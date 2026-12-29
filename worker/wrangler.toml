@@ -1,0 +1,9 @@
+name = "pocketpost-email"
+main = "email-worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+MAIL_URL = "https://inbox.example.com"
+# BACKUP_EMAIL = "you@example.net"
+
+# The secret is never written here:  npx wrangler secret put SHARED_SECRET
