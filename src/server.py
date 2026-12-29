@@ -822,6 +822,8 @@ def index_mail(user, folder, key, rel, raw, ts, fresh=False):
     with atomic():
         if one("SELECT 1 FROM msgs WHERE user=? AND key=?", user, key):
             return folder
+        if not os.path.exists(os.path.join(HOME, user, folder, rel)):
+            return folder                  # the account was deleted meanwhile: leave no trace for the next one with that name
         tids = [r["tid"] for r in rows(f"SELECT DISTINCT tid FROM refs WHERE user=? AND mid IN ({marks(ids)})", user, *ids)] if ids else []
         tid = tids[0] if tids else key
         for old in tids[1:]:
@@ -1978,7 +1980,10 @@ class App(BaseHTTPRequestHandler):
         try:
             folder = index_mail(user, "inbox", key, rel, data, time.time(), fresh=True)
             arrived(user, key, parse(data), rcpt, wanted)
-            folder = get_msg(user, key)["folder"]
+            m = get_msg(user, key)
+            if not m:
+                return                     # the account was deleted in between
+            folder = m["folder"]
         except Exception:
             traceback.print_exc()
         print(f"Received  to={user}  folder={folder}", flush=True)
