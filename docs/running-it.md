@@ -14,7 +14,9 @@ source ~/mail/env.sh && python3 dist/mail_app.py install
 
 **With systemd:** as the `mail-app` user, `cp dist/mail_app.py ~/mail_app.py`. Then `sudo systemctl restart pocketpost`.
 
-For Portuguese, build with `python3 build.py pt` and use `dist/mail_app.pt.py`.
+## Languages
+
+One installation speaks every language in `lang/`. People get their browser's language. They can choose another one below the sign-in form, or in Settings, General. Notices and automatic emails follow the choice of the person they go to.
 
 ## Back up
 

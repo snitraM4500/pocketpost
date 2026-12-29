@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in · %DOMAIN%</title><link rel="icon" href="/assets/icon.svg?v=%V%"><link rel="manifest" href="/manifest.webmanifest">
+<html lang="%LANG%"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{Sign in}} · %DOMAIN%</title><link rel="icon" href="/assets/icon.svg?v=%V%"><link rel="manifest" href="/manifest.webmanifest?lang=%LANG%">
 <link rel="stylesheet" href="/assets/app.css?v=%V%"></head>
 <body class="login"><main>
 <form method="post" action="/login" class="letter">
 <img class="mark" src="/assets/icon.svg?v=%V%" alt="">
-<h1>Your mail</h1><p class="sub">%DOMAIN%</p>%ERROR%
-<label for="u">User</label><input id="u" name="user" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
-<label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
-<label class="check"><input type="checkbox" name="stay" value="1"> Stay signed in on this device</label>
-<button class="btn primary wide">Sign in</button><p class="alt"><a href="/recover">I lost my password</a></p></form></main></body></html>
+<h1>{{Your mail}}</h1><p class="sub">%DOMAIN%</p>%ERROR%
+<label for="u">{{User}}</label><input id="u" name="user" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+<label for="p">{{Password}}</label><input id="p" name="password" type="password" autocomplete="current-password" required>
+<label class="check"><input type="checkbox" name="stay" value="1"> {{Stay signed in on this device}}</label>
+<button class="btn primary wide">{{Sign in}}</button><p class="alt"><a href="/recover">{{I lost my password}}</a></p></form>%LANGS%</main></body></html>

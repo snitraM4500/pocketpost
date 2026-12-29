@@ -90,7 +90,7 @@ def setUpModule():
     with open(os.path.join(home, "accounts.json"), "w") as f:
         json.dump(accounts, f)
     env = {**os.environ, "MAIL_HOME": home, "MAIL_PORT": str(port), "MAIL_DOMAIN": DOMAIN, "MAIL_SECRET": SECRET,
-           "SMTP_HOST": "127.0.0.1", "SMTP_PORT": str(relay.server_address[1]), "SMTP_PLAIN": "1"}
+           "SMTP_HOST": "127.0.0.1", "SMTP_PORT": str(relay.server_address[1]), "SMTP_PLAIN": "1", "MAIL_LANG": "en"}
     with open(os.path.join(home, "log"), "w") as log:
         server = subprocess.Popen([sys.executable, APP, "serve"], env=env, stdout=log, stderr=subprocess.STDOUT)
     wait(lambda: request("GET", "/health", quiet=True))
@@ -417,12 +417,49 @@ class Setup(unittest.TestCase):
 
 
 class Languages(unittest.TestCase):
-    def test_every_language_builds(self):
-        for name in os.listdir(os.path.join(ROOT, "lang")):
-            code = name[:-5]
-            subprocess.run([sys.executable, os.path.join(ROOT, "build.py"), code], check=True, stdout=subprocess.DEVNULL)
-            with open(os.path.join(ROOT, "dist", f"mail_app.{code}.py"), encoding="utf-8") as f:
-                compile(f.read(), name, "exec")
+    with open(os.path.join(ROOT, "lang", "pt.json"), encoding="utf-8") as f:
+        pt = json.load(f)
+
+    def test_the_browser_decides_until_you_do(self):
+        def signin(**headers):
+            return request("GET", "/", headers=headers)[2].decode()
+        self.assertIn('<html lang="en">', signin())
+        self.assertIn("Your mail", signin())
+        self.assertIn("O seu correio", signin(**{"Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8"}))
+        self.assertIn("Your mail", signin(**{"Accept-Language": "xx-YY,en;q=0.5"}))
+        status, headers, _ = request("GET", "/?lang=pt")
+        self.assertEqual((status, headers["Location"]), (303, "/"))
+        chosen = headers["Set-Cookie"].split(";")[0]
+        self.assertIn('<html lang="pt">', signin(**{"Cookie": chosen, "Accept-Language": "en"}))
+        self.assertIn(self.pt["Recover your account"], request("GET", "/recover", headers={"Cookie": chosen})[2].decode())
+        self.assertNotIn("Set-Cookie", request("GET", "/?lang=../x")[1])
+
+    def test_two_people_two_languages(self):
+        alice, bob = Browser("alice"), Browser("bob")
+        self.assertEqual(bob.get("boot")["settings"]["lang"], "")
+        self.assertIn(["pt", "Português"], bob.get("boot")["langs"])
+        self.assertEqual(bob.post("settings", lang="pt")[1]["lang"], "pt")
+        self.addCleanup(bob.post, "settings", lang="")
+        self.assertIn("/assets/lang-pt.js", bob.raw("GET", "/")[2].decode())
+        self.assertIn("/assets/lang-en.js", alice.raw("GET", "/")[2].decode())
+        self.assertEqual(json.loads(request("GET", "/manifest.webmanifest?lang=pt")[2])["name"], self.pt["Mail"])
+        self.assertIn(self.pt["There is something new in your mail."], bob.raw("GET", "/sw.js")[2].decode())
+        errors = [who.post("password", now="wrong", new="long enough")[1]["error"] for who in (alice, bob)]
+        self.assertNotEqual(*errors)
+        self.assertEqual(errors[1], self.pt[errors[0]])
+
+    def test_what_is_written_for_you_is_in_your_language(self):
+        alice = Browser("alice")
+        alice.post("admin", do="unlock", password=PASSWORD)
+        ines = Browser()
+        for do, subject in (("create", "Welcome to your mail"), ("reset", self.pt["The administrator gave you a new password"])):
+            status, answer = alice.post("admin", do=do, user="ines")
+            self.assertEqual(status, 200, answer)
+            ines.form("/login", user="ines", password=answer["password"])
+            ines.step(a="my own password", b="my own password")
+            ines.csrf = ines.get("boot")["csrf"]
+            wait(lambda: ines.find(subject))
+            ines.post("settings", lang="pt")              # so the second note is in Portuguese; Alice stays in English
 
 
 if __name__ == "__main__":

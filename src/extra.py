@@ -19,7 +19,10 @@ CREATE TABLE IF NOT EXISTS pushes(token TEXT PRIMARY KEY, user TEXT, endpoint TE
 CREATE TABLE IF NOT EXISTS notices(n INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT, title TEXT, body TEXT, hash TEXT, ts REAL);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 """
-TAGS = (("Important", "#b3372b"), ("Work", "#9a5a00"), ("Personal", "#157a55"), ("A tratar", "#2456d6"))
+
+
+def first_tags():
+    return (tr("Important"), "#b3372b"), (tr("Work"), "#9a5a00"), (tr("Personal"), "#157a55"), (tr("To do"), "#2456d6")
 
 
 def upgrade_db():
@@ -31,7 +34,8 @@ def upgrade_db():
     for user in load_accounts():
         if not meta("tags:" + user):
             meta("tags:" + user, "1")
-            for i, (name, color) in enumerate(TAGS):
+            speaking.lang = lang_of(user)
+            for i, (name, color) in enumerate(first_tags()):
                 run("INSERT INTO folders VALUES(?,?,?,?,2,?)", user, "t-" + secrets.token_hex(5), name, color, i)
 
 
@@ -73,11 +77,11 @@ def alias_action(user, d):
             name = re.sub(r"[^a-z0-9]+", "", fold(line(d.get("note"), 12)))[:12] or "extra"
             name += "." + secrets.token_hex(3)
         if not USER_RE.match(name):
-            raise Refuse("Use lowercase letters without accents, numbers, dot, hyphen or _.")
+            raise Refuse(tr("Use lowercase letters without accents, numbers, dot, hyphen or _."))
         if name in load_accounts() or one("SELECT 1 FROM aliases WHERE name=?", name) or name in ("postmaster", "abuse"):
-            raise Refuse("That address is already in use.")
+            raise Refuse(tr("That address is already in use."))
         if one("SELECT COUNT(*) n FROM aliases WHERE user=?", user)["n"] >= 100:
-            raise Refuse("You already have 100 addresses.")
+            raise Refuse(tr("You already have 100 addresses."))
         run("INSERT INTO aliases VALUES(?,?,?,1,?)", name, user, line(d.get("note"), 80), time.time())
     elif do == "toggle":
         run("UPDATE aliases SET active=1-active WHERE name=? AND user=?", name, user)
@@ -103,7 +107,7 @@ def clean_more(user, new, cur):
         cur["vacation"] = {"on": bool(v.get("on")), "subject": line(v.get("subject"), 200), "text": block(v.get("text"), 4000),
                            "from": day(v.get("from")), "until": day(v.get("until"))}
         if v.get("on") and not cur["vacation"]["text"]:
-            raise Refuse("Write the automatic reply.")
+            raise Refuse(tr("Write the automatic reply."))
         run("DELETE FROM answered WHERE user=?", user)
     if "quiet" in new and re.fullmatch(r"|([01]?\d|2[0-3])-([01]?\d|2[0-3])", str(new["quiet"])):
         cur["quiet"] = new["quiet"]
@@ -136,9 +140,9 @@ def contact_list(user):
 def save_contact(user, d, cid=None):
     c = clean_contact(d)
     if not c["name"] and not c["emails"]:
-        raise Refuse("Write the contact's name or email.")
+        raise Refuse(tr("Write the contact's name or email."))
     if (d.get("emails") and not c["emails"]) and any(line(x) for x in listed(d["emails"])):
-        raise Refuse("The contact's email isn't right.")
+        raise Refuse(tr("The contact's email isn't right."))
     cid = cid or "c-" + secrets.token_hex(6)
     run("INSERT OR REPLACE INTO contacts VALUES(?,?,?,?,?)", user, cid, c["name"], json.dumps(c), time.time())
     for e in c["emails"]:                # someone in the contacts is someone you trust, unless you blocked them
@@ -151,7 +155,7 @@ def contact_action(user, d):
     if do == "save":
         cid = str(d.get("id") or "")
         if cid and not one("SELECT 1 FROM contacts WHERE user=? AND id=?", user, cid):
-            raise Refuse("This contact no longer exists.")
+            raise Refuse(tr("This contact no longer exists."))
         return {"id": save_contact(user, d, cid)}
     if do == "delete":
         for i in listed(d.get("ids"))[:5000]:
@@ -557,7 +561,7 @@ def event_view(e, user=None):
 def put_event(user, e, eid=None):
     eid = eid or "e-" + secrets.token_hex(6)
     run("INSERT OR REPLACE INTO events(user,id,uid,rid,title,place,notes,start,finish,allday,rrule,skip,remind,color,org,orgname,guests,mine,seq,ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        user, eid, e["uid"], e["rid"], e["title"] or "(no title)", e["place"], e["notes"], e["start"], e["finish"], e["allday"], e["rrule"], json.dumps(e["skip"]), e["remind"],
+        user, eid, e["uid"], e["rid"], e["title"] or tr("(no title)"), e["place"], e["notes"], e["start"], e["finish"], e["allday"], e["rrule"], json.dumps(e["skip"]), e["remind"],
         e.get("color") or "#2456d6", e["org"], e["orgname"], json.dumps(e["guests"]), e.get("mine", ""), e["seq"], time.time())
     if e["rid"]:                          # one changed day of a series: that day leaves the series
         for m in rows("SELECT * FROM events WHERE user=? AND uid=? AND rid=''", user, e["uid"]):
@@ -581,14 +585,14 @@ def import_events(user, text):
             put_event(user, {**e, "color": old["color"] if old else ""}, old["id"] if old else None)
             n += 1
     if not got:
-        raise Refuse("There are no events in that file.")
+        raise Refuse(tr("There are no events in that file."))
     return {"n": n}
 
 
 def calendar_view(user, q):
     lo, hi = float(q.get("from") or 0), float(q.get("to") or 0)
     if not 0 < hi - lo <= 400 * 86400:
-        raise Refuse("Invalid period.")
+        raise Refuse(tr("Invalid period."))
     items, events = [], {}
     for e in rows("SELECT * FROM events WHERE user=? AND start<?", user, hi + 86400):
         for t in occurrences(e, lo - 86400, hi + 86400):
@@ -611,8 +615,8 @@ def notify_guests(user, e, guests, method, text):
     """Invitations go through the same queue as any other mail, so a failed one is not lost."""
     if not guests:
         return
-    when = f"{wall(e['start'], e['allday']):%d/%m/%Y}" + ("" if e["allday"] else f" at {wall(e['start']):%H:%M}")
-    subject = {"REQUEST": "Invitation", "CANCEL": "Cancelled"}[method] + f": {e['title']}, {when}"
+    when = f"{wall(e['start'], e['allday']):%d/%m/%Y}" + ("" if e["allday"] else tr(" at {0}", f"{wall(e['start']):%H:%M}"))
+    subject = {"REQUEST": tr("Invitation"), "CANCEL": tr("Cancelled")}[method] + f": {e['title']}, {when}"
     body = f"<p>{html.escape(text)}</p><p><b>{html.escape(e['title'])}</b><br>{when}" + (f"<br>{html.escape(e['place'])}" if e["place"] else "") + "</p>" + \
         (f"<p>{html.escape(e['notes'])}</p>".replace("\n", "<br>") if e["notes"] else "")
     queue_system(user, [{"name": g["name"], "addr": g["addr"]} for g in guests], subject, body, sender=e["org"], ics={"text": write_ics([e], method), "method": method}, each=len(guests) > 1)
@@ -632,7 +636,7 @@ def event_action(user, d):
     do = d.get("do")
     old = one("SELECT * FROM events WHERE user=? AND id=?", user, str(d.get("id") or ""))
     if d.get("id") and not old:
-        raise Refuse("This event no longer exists.")
+        raise Refuse(tr("This event no longer exists."))
     if do == "delete":
         own = event_view(old, user)["own"]
         if d.get("only"):                 # one day of a series
@@ -640,25 +644,25 @@ def event_action(user, d):
             run("UPDATE events SET skip=?, seq=seq+1 WHERE user=? AND id=?", json.dumps(skip), user, old["id"])
             new = one("SELECT * FROM events WHERE user=? AND id=?", user, old["id"])
             if own and new["org"]:
-                notify_guests(user, new, json.loads(new["guests"]), "REQUEST", "One of this event's days was cancelled. The dates were updated.")
+                notify_guests(user, new, json.loads(new["guests"]), "REQUEST", tr("One of this event's days was cancelled. The dates were updated."))
             return {}
         run("DELETE FROM events WHERE user=? AND (id=? OR (uid=? AND rid<>'' AND ?=''))", user, old["id"], old["uid"], old["rid"])
         if own and old["org"]:
-            notify_guests(user, {**dict(old), "seq": old["seq"] + 1}, json.loads(old["guests"]), "CANCEL", "This event was cancelled.")
+            notify_guests(user, {**dict(old), "seq": old["seq"] + 1}, json.loads(old["guests"]), "CANCEL", tr("This event was cancelled."))
         return {}
     if do != "save":
-        raise Refuse("Unknown action.")
+        raise Refuse(tr("Unknown action."))
     try:
         start, finish = float(d["start"]), float(d["finish"])
         wall(start), wall(finish)
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
-        raise Refuse("Choose the day and time.")
+        raise Refuse(tr("Choose the day and time."))
     allday = int(bool(d.get("allday")))
     if finish < start or finish - start > 366 * 86400:
-        raise Refuse("It has to end after it starts.")
+        raise Refuse(tr("It has to end after it starts."))
     title = line(d.get("title"), 200)
     if not title:
-        raise Refuse("Give the event a title.")
+        raise Refuse(tr("Give the event a title."))
     if old and not event_view(old, user)["own"]:         # someone else's event: only your reminder and colour are yours to change
         run("UPDATE events SET remind=?, color=? WHERE user=? AND id=?", clean_remind(d), clean_color(d), user, old["id"])
         return {"id": old["id"]}
@@ -667,11 +671,11 @@ def event_action(user, d):
     for g in listed(d.get("guests"))[:50]:
         a = line(g.get("addr") if isinstance(g, dict) else "", 254)
         if not ADDR_RE.fullmatch(a) or not a.isascii():
-            raise Refuse(f"Invalid address: {a}")
+            raise Refuse(tr("Invalid address: {0}", a))
         if a.lower() not in mine and a.lower() not in [x["addr"].lower() for x in guests]:
             guests.append({"name": line(g.get("name"), 100), "addr": a, "status": before.get(a.lower(), {}).get("status", "NEEDS-ACTION")})
     if guests and not can_send():
-        raise Refuse("Sending is not set up on the server, so you can't invite people.")
+        raise Refuse(tr("Sending is not set up on the server, so you can't invite people."))
     rule = line(d.get("rrule"), 300)
     e = {"uid": old["uid"] if old else f"{secrets.token_hex(12)}@{DOMAIN}", "rid": old["rid"] if old else "", "title": title, "place": line(d.get("place"), 300), "notes": block(d.get("notes"), 5000),
          "start": start, "finish": finish, "allday": allday, "rrule": rule if rule and parse_rule(rule) else "", "skip": json.loads(old["skip"]) if old and old["start"] == start else [],
@@ -684,10 +688,10 @@ def event_action(user, d):
     eid = put_event(user, e, old["id"] if old else None)
     row = one("SELECT * FROM events WHERE user=? AND id=?", user, eid)
     now = {g["addr"].lower() for g in guests}
-    notify_guests(user, row, [g for g in guests if changed or g["addr"].lower() not in before], "REQUEST", "You are invited to this event." if not old else "This event was updated.")
+    notify_guests(user, row, [g for g in guests if changed or g["addr"].lower() not in before], "REQUEST", tr("You are invited to this event.") if not old else tr("This event was updated."))
     gone = [g for a, g in before.items() if a not in now]
     if gone:
-        notify_guests(user, {**dict(row), "org": old["org"], "guests": json.dumps(gone)}, gone, "CANCEL", "You are no longer on this event's guest list.")
+        notify_guests(user, {**dict(row), "org": old["org"], "guests": json.dumps(gone)}, gone, "CANCEL", tr("You are no longer on this event's guest list."))
     return {"id": eid}
 
 
@@ -730,13 +734,13 @@ def answer_invite(user, d):
     raw = read_raw(m) if m else None
     method, events = read_ics(ics_of(parse(raw))) if raw else ("", [])
     if not events:
-        raise Refuse("The invitation is no longer here.")
+        raise Refuse(tr("The invitation is no longer here."))
     say = d.get("answer")
     if method == "CANCEL":
         for e in events:
             have = find_event(user, e["uid"], e["rid"])
             if have and have["org"] and have["org"] != m["faddr"].lower() and m["auth"] == "fail":
-                raise Refuse("This notice didn't come from whoever organised the event.")
+                raise Refuse(tr("This notice didn't come from whoever organised the event."))
             run("DELETE FROM events WHERE user=? AND uid=?" + (" AND rid=?" if e["rid"] else ""), user, e["uid"], *([e["rid"]] if e["rid"] else []))
             if e["rid"]:
                 for s in rows("SELECT * FROM events WHERE user=? AND uid=? AND rid=''", user, e["uid"]):
@@ -748,9 +752,9 @@ def answer_invite(user, d):
             put_event(user, e, old["id"] if old else None)
         return {"answer": "SAVED"}
     if say not in ("ACCEPTED", "TENTATIVE", "DECLINED"):
-        raise Refuse("Unknown answer.")
+        raise Refuse(tr("Unknown answer."))
     if not can_send():
-        raise Refuse("Sending is not set up on the server, so the answer can't go out.")
+        raise Refuse(tr("Sending is not set up on the server, so the answer can't go out."))
     mine = my_addresses(user)
     for e in events:
         me = next((g["addr"].lower() for g in e["guests"] if g["addr"].lower() in mine), mine[0])
@@ -762,7 +766,7 @@ def answer_invite(user, d):
     e = events[0]
     if ADDR_RE.fullmatch(e["org"]) and e["org"].isascii():
         row = {**e, "guests": json.dumps([{"name": get_settings(user)["name"], "addr": me, "status": say}]), "skip": "[]"}
-        word = {"ACCEPTED": "Accepted", "TENTATIVE": "Maybe", "DECLINED": "Declined"}[say]
+        word = {"ACCEPTED": tr("Accepted##answer"), "TENTATIVE": tr("Maybe"), "DECLINED": tr("Declined##answer")}[say]
         queue_system(user, [{"name": e["orgname"], "addr": e["org"]}], f"{word}: {e['title']}", f"<p>{word}: {html.escape(e['title'])}</p>", sender=me,
                      ics={"text": write_ics([row], "REPLY"), "method": "REPLY"})
     return {"answer": say}
@@ -800,7 +804,7 @@ def task_action(user, d):
     if do == "save":
         title, due = line(d.get("title"), 300), str(d.get("due") or "")
         if not title:
-            raise Refuse("Write the task.")
+            raise Refuse(tr("Write the task."))
         due = due if re.fullmatch(r"\d{4}-\d\d-\d\d", due) else ""
         if tid:
             run("UPDATE tasks SET title=?, due=? WHERE user=? AND id=?", title, due, user, tid)
@@ -816,7 +820,7 @@ def task_action(user, d):
 def note_action(user, d):
     key, text = str(d.get("key") or ""), block(d.get("text"), 5000)
     if not get_msg(user, key):
-        raise Refuse("This message is no longer here.")
+        raise Refuse(tr("This message is no longer here."))
     run("DELETE FROM notes WHERE user=? AND key=?", user, key)
     if text:
         run("INSERT INTO notes VALUES(?,?,?,?)", user, key, text, time.time())
@@ -842,7 +846,7 @@ def arrived(user, key, msg, rcpt, wanted):
         return
     if not wanted and m["folder"] != "spam":
         place(m, folder="spam")
-        run("UPDATE msgs SET why=? WHERE user=? AND key=?", json.dumps([f"You turned off the address {rcpt}"]), user, key)
+        run("UPDATE msgs SET why=? WHERE user=? AND key=?", json.dumps([tr("You turned off the address {0}", rcpt)]), user, key)
         return
     if m["folder"] == "spam":
         return
@@ -853,7 +857,7 @@ def arrived(user, key, msg, rcpt, wanted):
     guest_answered(user, m, msg)
     vacation(user, m, msg)
     if not m["seen"] and m["folder"] not in ("trash", "archive"):
-        notice(user, m["fname"] or "New mail", m["subject"] or "(no subject)", f"#/{m['folder']}/{quote(key)}", m["faddr"])
+        notice(user, m["fname"] or tr("New mail"), m["subject"] or tr("(no subject)"), f"#/{m['folder']}/{quote(key)}", m["faddr"])
 
 
 def vacation(user, m, msg):
@@ -875,7 +879,7 @@ def vacation(user, m, msg):
     if one("SELECT COUNT(*) n FROM answered WHERE user=? AND ts>?", user, time.time() - 3600)["n"] >= 20:
         return                            # a wave of mail must not use up the day's sending allowance
     run("INSERT OR REPLACE INTO answered VALUES(?,?,?)", user, addr, time.time())
-    queue_system(user, [{"name": m["fname"], "addr": m["faddr"]}], v["subject"] or f"Automatic reply: {m['subject']}",
+    queue_system(user, [{"name": m["fname"], "addr": m["faddr"]}], v["subject"] or tr("Automatic reply: {0}", m['subject']),
                  "<p>" + html.escape(v["text"]).replace("\n", "<br>") + "</p>", sender=to_me[0], auto=True, reply=m["key"])
 
 
@@ -1006,11 +1010,11 @@ def push_action(user, d):
         run("DELETE FROM pushes WHERE token=? AND user=?", str(d.get("token")), user)
         return {}
     if d.get("do") == "test":
-        notice(user, "It works", "Notifications reach this device with the app closed.", "#/inbox")
+        notice(user, tr("It works"), tr("Notifications reach this device with the app closed."), "#/inbox")
         return {"quiet": quiet_now(get_settings(user))}
     u = urlparse(str(d.get("endpoint", "")))
     if u.scheme != "https" or u.port or not PUSH_HOSTS.search(u.hostname or ""):
-        raise Refuse("This browser uses a notification service I don't know.")
+        raise Refuse(tr("This browser uses a notification service I don't know."))
     run("DELETE FROM pushes WHERE endpoint=?", u.geturl())
     token = secrets.token_urlsafe(24)
     last = one("SELECT COALESCE(MAX(n),0) n FROM notices")["n"]
@@ -1042,7 +1046,8 @@ def chores(now):
         for t in occurrences(e, last + ahead - shift, soon + ahead - shift + 1):
             at = t + shift - ahead
             if last < at <= now:
-                when = "all day" if e["allday"] else f"{wall(t):%H:%M}" if wall(t).date() == wall(now).date() else f"{wall(t):%d/%m %H:%M}"
+                speaking.lang = lang_of(e["user"])
+                when = tr("all day") if e["allday"] else f"{wall(t):%H:%M}" if wall(t).date() == wall(now).date() else f"{wall(t):%d/%m %H:%M}"
                 body = when + (f", {e['place']}" if e["place"] else "")
                 notice(e["user"], e["title"], body, "#/calendar")
                 tell(e["user"], "remind", title=e["title"], body=body)
@@ -1053,9 +1058,10 @@ def chores(now):
         m = get_msg(f["user"], f["key"])
         run("UPDATE followups SET told=1 WHERE user=? AND key=?", f["user"], f["key"])
         if m:
+            speaking.lang = lang_of(f["user"])
             to = json.loads(m["rcpt"])
             who = (to[0]["name"] or to[0]["addr"]) if to else ""
-            notice(f["user"], f"{who} hasn't replied yet", m["subject"] or "(no subject)", "#/waiting/" + quote(m["key"]))
+            notice(f["user"], tr("{0} hasn't replied yet", who), m["subject"] or tr("(no subject)"), "#/waiting/" + quote(m["key"]))
             tell(f["user"], "nudge", who=who, subject=m["subject"], key=m["key"])
     return soon
 
@@ -1089,7 +1095,7 @@ def unsubscribe(user, d):
     m = get_msg(user, d.get("key"))
     raw = read_raw(m) if m else None
     if raw is None:
-        raise Refuse("This message is no longer here.")
+        raise Refuse(tr("This message is no longer here."))
     msg = parse(raw)
     urls = re.findall(r"<((?:https|mailto):[^<>\s]+)>", str(msg.get("List-Unsubscribe") or ""))
     web, mail = next((u for u in urls if u.startswith("https:")), ""), next((u for u in urls if u.startswith("mailto:")), "")
@@ -1111,7 +1117,7 @@ def unsubscribe(user, d):
             queue_system(user, [{"name": "", "addr": addr}], q.get("subject", ["unsubscribe"])[0], html.escape(q.get("body", ["unsubscribe"])[0]), auto=True)
             done()
             return {"done": True}
-    raise Refuse("This message doesn't say how to unsubscribe.")
+    raise Refuse(tr("This message doesn't say how to unsubscribe."))
 
 
 def sweep(user, d):
@@ -1127,10 +1133,10 @@ MAX_XML = 30 * MB
 def xml_of(z, name):
     info = z.getinfo(name)
     if info.file_size > MAX_XML:
-        raise Refuse("The document is too large to show here.")
+        raise Refuse(tr("The document is too large to show here."))
     data = z.read(name)
     if b"<!DOCTYPE" in data[:4000] or b"<!ENTITY" in data:
-        raise Refuse("The document has something that isn't safe to open.")
+        raise Refuse(tr("The document has something that isn't safe to open."))
     return ElementTree.fromstring(data)
 
 
@@ -1218,7 +1224,7 @@ def read_xlsx(z, max_rows=500, max_cols=40):
                 elif kind == "inlineStr":
                     v = "".join(t.text or "" for t in c.iter() if tag(t) == "t")
                 elif kind == "b":
-                    v = "TRUE" if v == "1" else "FALSE"
+                    v = tr("TRUE") if v == "1" else tr("FALSE")
                 elif kind in ("", "n") and v:
                     try:
                         n = float(v)
@@ -1226,7 +1232,7 @@ def read_xlsx(z, max_rows=500, max_cols=40):
                             d = base + timedelta(days=n)
                             v = f"{d:%H:%M}" if n < 1 else f"{d:%d/%m/%Y}" + (f" {d:%H:%M}" if n % 1 else "")
                         else:
-                            v = f"{n:.10g}" if "e" not in f"{n:.10g}" else f"{n:.0f}"
+                            v = f"{n:.10g}".replace(".", LANGS.get(speaking.lang, {}).get("decimal", ".")) if "e" not in f"{n:.10g}" else f"{n:.0f}"
                     except (ValueError, OverflowError):
                         pass
                 cells[col] = v
@@ -1241,7 +1247,7 @@ def read_pptx(z):
     out = []
     files = sorted((n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)), key=lambda n: int(re.search(r"(\d+)\.xml", n)[1]))
     for i, n in enumerate(files[:200], 1):
-        out.append({"t": "h2", "x": f"Slide {i}"})
+        out.append({"t": "h2", "x": tr("Slide {0}", i)})
         for p in (x for x in xml_of(z, n).iter() if tag(x) == "p"):
             text = "".join(t.text or "" for t in p.iter() if tag(t) == "t").strip()
             if text:
@@ -1273,15 +1279,15 @@ def look_inside(name, data):
                 return OFFICE[ext](z)
         if ext == "zip":
             with zipfile.ZipFile(data if isinstance(data, str) else io.BytesIO(data)) as z:
-                return {"kind": "sheet", "sheets": [{"name": "Contents", "rows": [["Name", "Size"]] + [[i.filename, f"{max(1, i.file_size // 1000)} KB"] for i in z.infolist() if not i.is_dir()][:500], "more": len(z.infolist()) > 500}]}
+                return {"kind": "sheet", "sheets": [{"name": tr("Contents"), "rows": [[tr("Name"), tr("Size")]] + [[i.filename, f"{max(1, i.file_size // 1000)} KB"] for i in z.infolist() if not i.is_dir()][:500], "more": len(z.infolist()) > 500}]}
         if ext == "eml":
             if isinstance(data, str):
                 with open(data, "rb") as f:
                     data = f.read()
             msg = parse(data)
             text, page, atts = read_parts(msg)
-            head = [{"t": "p", "x": f"{l}: {dh(msg.get(h))}"} for l, h in (("From", "From"), ("To", "To"), ("Date", "Date")) if msg.get(h)]
-            return {"kind": "doc", "blocks": [{"t": "h1", "x": dh(msg.get("Subject")) or "(no subject)"}] + head + [{"t": "p", "x": p} for p in (text or html_to_text(page)).split("\n\n")[:2000]] + [{"t": "li", "x": a["name"]} for a in atts]}
+            head = [{"t": "p", "x": f"{l}: {dh(msg.get(h))}"} for l, h in ((tr("From"), "From"), (tr("To"), "To"), (tr("Date"), "Date")) if msg.get(h)]
+            return {"kind": "doc", "blocks": [{"t": "h1", "x": dh(msg.get("Subject")) or tr("(no subject)")}] + head + [{"t": "p", "x": p} for p in (text or html_to_text(page)).split("\n\n")[:2000]] + [{"t": "li", "x": a["name"]} for a in atts]}
     except Refuse:
         raise
     except (zipfile.BadZipFile, KeyError, StopIteration, ValueError, ElementTree.ParseError, RuntimeError, NotImplementedError, zlib_error, RecursionError):
@@ -1381,12 +1387,13 @@ FOLDER_NAMES = {"inbox": "inbox", "entrada": "inbox", "caixa de entrada": "inbox
 
 def import_mail(user, up, target):
     state = importing[user]
+    speaking.lang = lang_of(user)
     try:
         mine = {a.lower() for a in my_addresses(user)}
         have = {r["mid"] for r in rows("SELECT mid FROM msgs WHERE user=? AND mid<>''", user)}
         for hint, raw in each_mail(upload_path(up["id"]), up["name"]):
             if shutil.disk_usage(HOME).free < MIN_FREE_BYTES + 50 * MB:
-                state["error"] = "The server is almost out of space. I stopped halfway."
+                state["error"] = tr("The server is almost out of space. I stopped halfway.")
                 break
             try:
                 msg = parse(raw)
@@ -1420,10 +1427,10 @@ def import_mail(user, up, target):
                 traceback.print_exc()
                 state["bad"] += 1
         if not (state["n"] or state["same"] or state["bad"] or state["error"]):
-            state["error"] = "No messages found in that file. Use .mbox, .eml or a .zip of them."
+            state["error"] = tr("No messages found in that file. Use .mbox, .eml or a .zip of them.")
     except Exception as e:
         traceback.print_exc()
-        state["error"] = f"The import stopped: {e}"[:200]
+        state["error"] = tr("The import stopped: {0}", e)[:200]
     finally:
         file_action(user, {"do": "delete", "refs": ["u:" + up["id"]]})
         state["done"] = True
@@ -1434,7 +1441,7 @@ def import_mail(user, up, target):
 def start_import(user, d):
     up = one("SELECT * FROM uploads WHERE id=? AND user=? AND drive=1", str(d.get("id")), user)
     if not up:
-        raise Refuse("The file didn't reach the server. Try again.")
+        raise Refuse(tr("The file didn't reach the server. Try again."))
     if d.get("what") in ("contacts", "calendar"):
         try:
             with open(upload_path(up["id"]), "rb") as f:
@@ -1445,17 +1452,17 @@ def start_import(user, d):
             file_action(user, {"do": "delete", "refs": ["u:" + up["id"]]})
     target = str(d.get("folder") or "auto")
     if target != "auto" and not folder_ok(user, target):
-        raise Refuse("That folder no longer exists.")
+        raise Refuse(tr("That folder no longer exists."))
     with lock:
         if user in importing:
-            raise Refuse("An import is already running.")
+            raise Refuse(tr("An import is already running."))
         importing[user] = {"n": 0, "same": 0, "bad": 0, "error": "", "done": False}
     threading.Thread(target=import_mail, args=(user, dict(up), target), daemon=True).start()
     return {}
 
 
 def export_names(user):
-    return {"inbox": "Inbox", "archive": "Archive", "sent": "Sent", "spam": "Spam", "trash": "Trash"} | \
+    return {"inbox": tr("Inbox"), "archive": tr("Archive"), "sent": tr("Sent"), "spam": tr("Spam"), "trash": tr("Trash")} | \
         {r["id"]: safe_name(r["name"]) or r["id"] for r in rows("SELECT id,name FROM folders WHERE user=? AND files=0", user)}
 
 
@@ -1482,7 +1489,7 @@ def send_export(app, user, q):
     if what == "mbox":
         folder = q.get("f", "inbox")
         if folder not in names:
-            raise Refuse("That folder no longer exists.")
+            raise Refuse(tr("That folder no longer exists."))
         app.close_connection = True
         app.head(200, "application/mbox", headers=[app.disposition("attachment", f"{names[folder]}.mbox")])
         for r in rows("SELECT user,key FROM msgs WHERE user=? AND folder=? ORDER BY ts", user, folder):
@@ -1493,7 +1500,7 @@ def send_export(app, user, q):
                 app.wfile.write(f"From {re.sub(r'[^!-~]', '', m['faddr']) or 'MAILER-DAEMON'} {time.asctime(time.gmtime(m['ts']))}\n".encode() + raw + (b"\n" if raw.endswith(b"\n") else b"\n\n"))
         return None
     app.close_connection = True
-    app.head(200, "application/zip", headers=[app.disposition("attachment", f"mail-{user}-{stamp_}.zip")])
+    app.head(200, "application/zip", headers=[app.disposition("attachment", tr("mail-{0}-{1}.zip", user, stamp_))])
     with zipfile.ZipFile(Outward(app.wfile), "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
         z.writestr("contactos.vcf", write_vcards(user))
         z.writestr("calendario.ics", write_ics(rows("SELECT * FROM events WHERE user=?", user)))
@@ -1501,10 +1508,10 @@ def send_export(app, user, q):
             m = get_msg(user, r["key"])
             raw = read_raw(m) if m else None
             if raw is not None:
-                z.writestr(f"{names.get(m['folder'], 'Archive')}/{time.strftime('%Y-%m-%d', time.localtime(m['ts']))} {(safe_name(m['subject']) or 'message')[:60]} {m['key'][-20:-6]}.eml", raw)
+                z.writestr(f"{names.get(m['folder'], tr('Archive'))}/{time.strftime('%Y-%m-%d', time.localtime(m['ts']))} {(safe_name(m['subject']) or tr('message'))[:60]} {m['key'][-20:-6]}.eml", raw)
         for u in rows("SELECT * FROM uploads WHERE user=? AND drive=1", user):
             if os.path.exists(upload_path(u["id"])):
-                z.write(upload_path(u["id"]), f"Files/{u['id'][:6]} {u['name']}")
+                z.write(upload_path(u["id"]), tr("Files/{0} {1}", u['id'][:6], u['name']))
     return None
 
 
@@ -1526,10 +1533,10 @@ def feed_action(user, d):
 def preview(user, q):
     got = file_bytes(user, q.get("ref"))
     if not got:
-        raise Refuse("The file is no longer here.")
+        raise Refuse(tr("The file is no longer here."))
     seen = look_inside(got[0], got[2])
     if not seen:
-        raise Refuse("I couldn't read this file.")
+        raise Refuse(tr("I couldn't read this file."))
     return seen
 
 

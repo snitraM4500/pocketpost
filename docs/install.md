@@ -83,6 +83,7 @@ They are in `~/mail/env.sh`. Restart the app after you change them.
 | `MAIL_DOMAIN` | Your domain, the part after the @ |
 | `MAIL_SECRET` | The password between the Worker and the app. The Worker calls it `SHARED_SECRET` |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_LOGIN`, `SMTP_KEY` | Your SMTP relay |
+| `MAIL_LANG` | The language for people who haven't opened the mail yet and for the commands, such as `en` or `pt`. Everybody else gets their browser's language or the one they chose |
 | `MAIL_PORT` | The local port, 8025 if you leave it out |
 | `MAIL_HOME` | Where the mail is kept, `~/mail` if you leave it out |
 

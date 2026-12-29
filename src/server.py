@@ -184,6 +184,65 @@ def marks(seq):
     return ",".join("?" * len(seq))
 
 
+# ---------- languages ----------
+
+LANGS = {}       # filled in by the build from lang/*.json: code -> {"name", "locale", "decimal", "text"}. English is the source.
+speaking = threading.local()             # .lang: the language of whoever this thread is answering
+
+
+def tr(text, *args):
+    """The text in the current language. "##" starts a note for translators, {0} {1} are filled from args."""
+    lang = LANGS.get(getattr(speaking, "lang", None) or host_lang()) or {"text": {}}
+    said = lang["text"].get(text) or text.partition("##")[0]
+    return re.sub(r"\{(\d)\}", lambda m: str(args[int(m[1])]), said) if args else said
+
+
+def pick_lang(wanted):
+    """The first known language in a list such as "pt-BR,pt;q=0.9,en"."""
+    for code in re.findall(r"[a-z]{2,3}(?=[-_.,;:]|$)", re.sub(r"\s|(?<=[a-z])[-_][a-z0-9-]+", "", str(wanted).lower())):
+        if code == "en" or code in LANGS:
+            return code
+    return ""
+
+
+def host_lang():
+    """What the server itself speaks: MAIL_LANG, else the machine's language."""
+    return pick_lang(os.environ.get("MAIL_LANG", "")) or pick_lang(os.environ.get("LC_ALL") or os.environ.get("LANG") or "") or "en"
+
+
+def lang_of(user):
+    """The language someone chose, else the one of the browser they last used."""
+    return pick_lang(get_settings(user)["lang"]) or pick_lang(meta("lang:" + user) or "") or host_lang()
+
+
+@contextmanager
+def in_language_of(user):
+    before = getattr(speaking, "lang", None)
+    speaking.lang = lang_of(user)
+    try:
+        yield
+    finally:
+        speaking.lang = before
+
+
+def page(name):
+    """An HTML page from src/, with each {{text}} in the current language."""
+    lang = getattr(speaking, "lang", None) or host_lang()
+    return fill(ASSETS[name][1].decode()).replace("%LANG%", lang).replace("%DOMAIN%", html.escape(DOMAIN)).replace("%LANGS%", lang_links(lang))
+
+
+def fill(text):
+    return re.sub(r"\{\{(.+?)\}\}", lambda m: html.escape(tr(m[1])), text)
+
+
+def lang_names():
+    return [["en", "English"]] + [[code, x["name"]] for code, x in sorted(LANGS.items(), key=lambda i: i[1]["name"])]
+
+
+def lang_links(now):
+    return '<nav class="langs">' + "".join(f'<a href="/?lang={c}" lang="{c}"{" aria-current=true" if c == now else ""}>{html.escape(n)}</a>' for c, n in lang_names()) + "</nav>"
+
+
 # ---------- accounts and settings ----------
 
 def load_accounts():
@@ -223,7 +282,7 @@ def pw_mark(user):
     return hashlib.sha256(account["hash"].encode()).hexdigest()[:24] if account and not account.get("off") else None
 
 
-DEFAULTS = {"name": "", "signature": "", "theme": "auto", "density": "normal", "images": False,
+DEFAULTS = {"name": "", "lang": "", "signature": "", "theme": "auto", "density": "normal", "images": False,
             "notify": False, "sound": True, "undo": UNDO_SECONDS, "spam": True, "rules": [], "templates": [],
             "vacation": {"on": False, "subject": "", "text": "", "from": "", "until": ""}, "quiet": "", "who": "all", "remind": 30}
 
@@ -256,6 +315,8 @@ def clean_settings(user, new):
     if isinstance(new.get("templates"), list):
         cur["templates"] = [{"name": str(t.get("name", ""))[:80], "text": str(t.get("text", ""))[:10000]}
                             for t in new["templates"][:50] if isinstance(t, dict) and str(t.get("name", "")).strip()]
+    if "lang" in new:
+        cur["lang"] = pick_lang(new["lang"])
     clean_more(user, new, cur)
     run("INSERT OR REPLACE INTO settings VALUES(?,?)", user, json.dumps(cur))
     return cur
@@ -477,7 +538,7 @@ def read_parts(msg):
         cid = (p.get("Content-ID") or "").strip().strip("<>")
         if not name:
             ext = {"message/rfc822": ".eml", "text/calendar": ".ics"}.get(ctype) or mimetypes.guess_extension(ctype) or ".bin"
-            name = ("message" if ext == ".eml" else "picture" if ctype.startswith("image/") else "attachment") + f"-{i}{ext}"
+            name = (tr("message") if ext == ".eml" else tr("picture") if ctype.startswith("image/") else tr("attachment")) + f"-{i}{ext}"
         atts.append({"part": i, "name": name, "ctype": ctype, "cid": cid, "p": p})
     page_text = part_text(page) if page is not None else ""
     for a in atts:
@@ -697,63 +758,63 @@ def judge(user, msg, info, text, page, atts):
     auth = "fail" if bad else "pass" if a.get("dmarc") == "pass" or a.get("dkim") == "pass" else ""
     rule = one("SELECT rule FROM senders WHERE user=? AND addr=?", user, addr)
     if rule and rule["rule"] == "block":
-        return 99.0, ["You blocked this sender"], auth
+        return 99.0, [tr("You blocked this sender")], auth
     if known(user, addr) and not bad:
         return 0.0, [], auth
 
     if rule and rule["rule"] == "spam":
-        add(6, "You marked this sender as spam before")
+        add(6, tr("You marked this sender as spam before"))
     if a.get("dmarc") == "fail":
-        add(3, "The sender's domain says this message isn't theirs (DMARC)")
+        add(3, tr("The sender's domain says this message isn't theirs (DMARC)"))
     elif bad:
-        add(2, "The server that sent it isn't authorised by the sender (SPF)")
+        add(2, tr("The server that sent it isn't authorised by the sender (SPF)"))
     if dom == DOMAIN and DOMAIN and bad:
-        add(4, f"Pretends to come from {DOMAIN}")
+        add(4, tr("Pretends to come from {0}", DOMAIN))
     try:
         cf = float(msg.get("X-CF-SpamH-Score") or 0)     # some routed mail carries it; absent is neutral
     except ValueError:
         cf = 0
     if cf >= 5:
-        add(3, "Cloudflare gave it a high spam score")
+        add(3, tr("Cloudflare gave it a high spam score"))
     if not addr:
-        add(3, "It has no sender")
+        add(3, tr("It has no sender"))
     shown = ADDR_RE.search(info["fname"])
     if shown and site(shown[0].rpartition("@")[2]) != site(dom):
-        add(3, "The name shows an address different from the real one")
+        add(3, tr("The name shows an address different from the real one"))
     reply = addresses(msg.get("Reply-To"))
     if reply:
         rdom = reply[0][1].lower().rpartition("@")[2]
         if site(rdom) != site(dom) and rdom in FREEMAIL:
-            add(2, "Replies would go to a different personal address")
+            add(2, tr("Replies would go to a different personal address"))
     subject = info["subject"]
     letters = [c for c in subject if c.isalpha()]
     if len(letters) > 10 and sum(c.isupper() for c in letters) / len(letters) > 0.8:
-        add(1, "Subject all in capitals")
+        add(1, tr("Subject all in capitals"))
     if re.search(r"[!$€]{2,}", subject):
-        add(1, "Too much punctuation in the subject")
+        add(1, tr("Too much punctuation in the subject"))
     flat = fold(f"{subject} {text[:6000]}")
     hits = sum(bool(re.search(p, flat)) for p in MONEY)
     if hits:
-        add(min(4.5, 1.6 * hits), "Phrases typical of scams or advertising")
+        add(min(4.5, 1.6 * hits), tr("Phrases typical of scams or advertising"))
     for m in re.finditer(r"(?is)<a\b[^>]*href\s*=\s*[\"']?(https?://[^\"'\s>]+)[^>]*>(.*?)</a>", page[:200_000]):
         host = (urlparse(m[1]).hostname or "") if "[" not in m[1] else ""
         label = re.sub(r"<[^>]*>|\s", "", m[2])
         seen_host = re.match(r"(?i)(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/?#]|$)", label)
         if re.fullmatch(r"[\d.]+", host) or host.startswith("xn--") or ".xn--" in host:
-            add(2.5, "Has links to disguised addresses")
+            add(2.5, tr("Has links to disguised addresses"))
             break
         if seen_host and site(seen_host[1]) != site(host) and "list-unsubscribe" not in {k.lower() for k in msg.keys()}:
-            add(2.5, "A link shows one site and opens another")
+            add(2.5, tr("A link shows one site and opens another"))
             break
     if any(ext_of(x["name"]) in BAD_FILES for x in atts):
-        add(3, "Carries a file that could be dangerous")
+        add(3, tr("Carries a file that could be dangerous"))
     if not msg.get("Message-ID") or not msg.get("Date"):
-        add(1.5, "It lacks details that normal emails have")
+        add(1.5, tr("It lacks details that normal emails have"))
     if page and len(html_to_text(page)) < 40 and "<img" in page.lower():
-        add(1.5, "It's only a picture, with no text")
+        add(1.5, tr("It's only a picture, with no text"))
     p = bayes(user, words(subject, text, addr))
     if p is not None and p > 0.6:
-        add((p - 0.5) * 10, "Looks like what you marked as spam before")
+        add((p - 0.5) * 10, tr("Looks like what you marked as spam before"))
     elif p is not None and p < 0.3:
         score -= (0.5 - p) * 6
     return round(max(0, score), 1), why, auth
@@ -1005,7 +1066,7 @@ def boot(s):
             "folders": [dict(r) for r in rows("SELECT id,name,color,files FROM folders WHERE user=? ORDER BY pos", user)],
             "blocked": [r["addr"] for r in rows("SELECT addr FROM senders WHERE user=? AND rule='block' ORDER BY addr", user)],
             "storage": {"used": used, "free": disk.free, "total": disk.total}, "canSend": bool(SMTP_PLAIN or (SMTP_LOGIN and SMTP_KEY)),
-            "limits": {"attach": MAX_ATTACH_BYTES, "drive": MAX_DRIVE_BYTES}, "keepDays": KEEP_DAYS,
+            "langs": lang_names(), "limits": {"attach": MAX_ATTACH_BYTES, "drive": MAX_DRIVE_BYTES}, "keepDays": KEEP_DAYS,
             "aliases": alias_view(user), "addresses": my_addresses(user), "feed": meta("feedof:" + user), "importing": bool(importing.get(user))}
 
 
@@ -1124,7 +1185,7 @@ def act(user, d):
     ms = [m for m in (get_msg(user, k) for k in keys) if m]
     undo = [{"key": m["key"], "folder": m["folder"]} for m in ms]
     if what == "move" and not folder_ok(user, value):
-        raise Refuse("That folder no longer exists.")
+        raise Refuse(tr("That folder no longer exists."))
     if what == "restore":            # undo of a move: every message back to where it was
         back = {b["key"]: b["folder"] for b in value if folder_ok(user, b.get("folder"))}
         for m in ms:
@@ -1160,7 +1221,7 @@ def act(user, d):
                 place(m, snooze=t, folder="inbox") if t > time.time() else place(m, snooze=0)
             elif what == "tag":
                 if not one("SELECT 1 FROM folders WHERE user=? AND id=? AND files=2", user, str(value)):
-                    raise Refuse("That tag no longer exists.")
+                    raise Refuse(tr("That tag no longer exists."))
                 run("INSERT OR IGNORE INTO labels VALUES(?,?,?)", user, m["key"], value)
             elif what == "untag":
                 run("DELETE FROM labels WHERE user=? AND tag=? AND key IN (SELECT key FROM msgs WHERE user=? AND tid=?)", user, str(value), user, m["tid"])
@@ -1172,7 +1233,7 @@ def act(user, d):
                 if m["folder"] in ("trash", "spam"):
                     erase(m)
             else:
-                raise Refuse("Unknown action.")
+                raise Refuse(tr("Unknown action."))
     return {"undo": undo if what in ("move", "spam", "ham") else []}
 
 
@@ -1187,9 +1248,9 @@ def folder_action(user, d):
     files = d.get("files") if d.get("files") in (1, 2) else 0      # 0 mail, 1 files, 2 a tag
     if do == "create":
         if not name:
-            raise Refuse("Give the folder a name.")
+            raise Refuse(tr("Give the folder a name."))
         if one("SELECT 1 FROM folders WHERE user=? AND files=? AND name=? COLLATE NOCASE", user, files, name):
-            raise Refuse("You already have a tag with that name." if files == 2 else "You already have a folder with that name.")
+            raise Refuse(tr("You already have a tag with that name.") if files == 2 else tr("You already have a folder with that name."))
         fid = ("t-" if files == 2 else "f-") + secrets.token_hex(5)
         run("INSERT INTO folders VALUES(?,?,?,?,?,?)", user, fid, name, color, files, time.time())
         if not files:
@@ -1197,7 +1258,7 @@ def folder_action(user, d):
         return {"id": fid}
     f = one("SELECT * FROM folders WHERE user=? AND id=?", user, fid)
     if not f:
-        raise Refuse("That folder no longer exists.")
+        raise Refuse(tr("That folder no longer exists."))
     if do == "rename":
         run("UPDATE folders SET name=?, color=? WHERE user=? AND id=?", name or f["name"], color, user, fid)
     elif do == "delete":
@@ -1220,7 +1281,7 @@ def upload_path(uid):
 def add_upload(user, name, ctype, src, drive, limit, length=None):
     """Save a stream (or bytes) as an upload. Returns what the browser needs to show it."""
     if shutil.disk_usage(HOME).free < MIN_FREE_BYTES + (length or 0):
-        raise Refuse("The server is almost out of space.")
+        raise Refuse(tr("The server is almost out of space."))
     uid = secrets.token_hex(12)
     tmp, size = upload_path(uid) + ".part", 0
     try:
@@ -1232,17 +1293,17 @@ def add_upload(user, name, ctype, src, drive, limit, length=None):
                     break
                 size += len(chunk)
                 if size > limit:
-                    raise Refuse(f"The file is over {limit // MB} MB.")
+                    raise Refuse(tr("The file is over {0} MB.", limit // MB))
                 f.write(chunk)
                 if left is not None:
                     left -= len(chunk)
         if length is not None and size != length:
-            raise Refuse("The upload was interrupted.")
+            raise Refuse(tr("The upload was interrupted."))
         os.rename(tmp, upload_path(uid))
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
-    name = safe_name(name) or "file"
+    name = safe_name(name) or tr("file")
     kind = kind_of(name, ctype)
     run("INSERT INTO uploads VALUES(?,?,?,?,?,?,?,?)", uid, user, name, ctype[:100], kind, size, time.time(), int(drive))
     return {"id": uid, "name": name, "size": size, "kind": kind}
@@ -1264,7 +1325,7 @@ def file_bytes(user, ref):
             if int(part) < len(ps):
                 p = ps[int(part)]
                 r = one("SELECT name FROM files WHERE user=? AND key=? AND part=?", user, key, int(part))
-                return (r["name"] if r else part_name(p) or f"attachment-{part}"), p.get_content_type(), part_bytes(p)
+                return (r["name"] if r else part_name(p) or tr("attachment-{0}", part)), p.get_content_type(), part_bytes(p)
     return None
 
 
@@ -1274,7 +1335,7 @@ def file_action(user, d):
     if do == "place":
         folder = d.get("folder")
         if folder and not one("SELECT 1 FROM folders WHERE user=? AND id=? AND files=1", user, folder):
-            raise Refuse("That folder no longer exists.")
+            raise Refuse(tr("That folder no longer exists."))
         with atomic():
             for r in refs:
                 run("DELETE FROM places WHERE user=? AND ref=?", user, r)
@@ -1327,9 +1388,9 @@ def save_draft(user, d):
     with lock:
         old = one("SELECT * FROM drafts WHERE id=? AND user=?", did, user) if did else None
         if did and not old:
-            raise Refuse("This draft was already sent or deleted.")
+            raise Refuse(tr("This draft was already sent or deleted."))
         if old and old["state"] != "draft":
-            raise Refuse("This message is already being sent.")
+            raise Refuse(tr("This message is already being sent."))
         did = did or secrets.token_hex(12)
         if old:                           # an invitation that failed keeps its calendar part when it is sent again
             data["ics"] = json.loads(old["data"]).get("ics")
@@ -1341,18 +1402,18 @@ def queue_send(user, d):
     did, data = save_draft(user, d)
     everyone = data["to"] + data["cc"] + data["bcc"]
     if not everyone:
-        raise Refuse("Choose at least one recipient.")
+        raise Refuse(tr("Choose at least one recipient."))
     if len(everyone) > 50:
-        raise Refuse("At most 50 recipients at a time.")
+        raise Refuse(tr("At most 50 recipients at a time."))
     for p in everyone:
         if not ADDR_RE.fullmatch(p["addr"]) or not p["addr"].isascii():
-            raise Refuse(f"Invalid address: {p['addr']}")
+            raise Refuse(tr("Invalid address: {0}", p['addr']))
     if data["each"] and (data["cc"] or data["bcc"]):
-        raise Refuse("When sending separately, use only the To field.")
+        raise Refuse(tr("When sending separately, use only the To field."))
     if sum(f["size"] for f in data["files"]) > MAX_ATTACH_BYTES:
-        raise Refuse(f"The attachments are over {MAX_ATTACH_BYTES // MB} MB in total.")
+        raise Refuse(tr("The attachments are over {0} MB in total.", MAX_ATTACH_BYTES // MB))
     if not DOMAIN or not (SMTP_PLAIN or (SMTP_LOGIN and SMTP_KEY)):
-        raise Refuse("Sending is not set up: SMTP_LOGIN and SMTP_KEY are missing on the server.")
+        raise Refuse(tr("Sending is not set up: SMTP_LOGIN and SMTP_KEY are missing on the server."))
     now = time.time()
     try:
         at = float(d.get("at") or 0)
@@ -1393,7 +1454,7 @@ def build(user, d):
         path = upload_path(f["id"])
         r = one("SELECT ctype FROM uploads WHERE id=? AND user=?", f["id"], user)
         if not r or not os.path.exists(path):
-            raise RuntimeError(f"the attachment {f['name']} no longer exists")
+            raise RuntimeError(tr("the attachment {0} no longer exists", f['name']))
         ctype = mimetypes.guess_type(f["name"])[0] or r["ctype"] or ""
         if not re.fullmatch(r"[\w.+-]+/[\w.+-]+", ctype) or ctype.startswith(("message/", "multipart/")):
             ctype = "application/octet-stream"
@@ -1413,17 +1474,18 @@ def deliver(msg, to):
 
 def why_failed(exc):
     if isinstance(exc, smtplib.SMTPAuthenticationError):
-        return "The mail relay refused the login or key (error 535). Check SMTP_LOGIN and SMTP_KEY in ~/mail/env.sh."
+        return tr("The mail relay refused the login or key (error 535). Check SMTP_LOGIN and SMTP_KEY in ~/mail/env.sh.")
     if isinstance(exc, (TimeoutError, ConnectionError, OSError)) and not isinstance(exc, smtplib.SMTPException):
-        return "The server couldn't connect to the mail relay. Check its internet connection and try again."
-    return f"Sending failed: {exc}"[:400]
+        return tr("The server couldn't connect to the mail relay. Check its internet connection and try again.")
+    return tr("Sending failed: {0}", exc)[:400]
 
 
 def for_person(d, p):
-    """One person's own copy: {nome} and {email} become theirs."""
+    """One person's own copy: {name} and {email} become theirs. The word may be in any of the app's languages."""
+    word = "|".join({"name", re.escape(tr("{name}")[1:-1])} | {re.escape(x["text"].get("{name}", "{name}")[1:-1]) for x in LANGS.values()})
     first = (p["name"] or "").split(" ")[0]
     def fill(text, safe):
-        text = re.sub(r"(?i) ?\{(?:nome|name)\}", lambda m: (" " if m[0][0] == " " else "") + safe(first) if first else "", text)
+        text = re.sub(r"(?i) ?\{(?:" + word + r")\}", lambda m: (" " if m[0][0] == " " else "") + safe(first) if first else "", text)
         text = re.sub(r"(?i) ?\{(?:nome completo|full name)\}", lambda m: (" " if m[0][0] == " " else "") + safe(p["name"]) if p["name"] else "", text)
         return re.sub(r"(?i)\{email\}", lambda m: safe(p["addr"]), text)
     return {**d, "to": [p], "subject": fill(d["subject"], str), "html": fill(d["html"], html.escape)}
@@ -1431,6 +1493,7 @@ def for_person(d, p):
 
 def send_queued(r):
     user, d = r["user"], json.loads(r["data"])
+    speaking.lang = lang_of(user)
     copies = [for_person(d, p) for p in d["to"]] if d.get("each") and len(d["to"]) > 1 else [for_person(d, d["to"][0])] if d.get("each") and d["to"] else [d]
     left, refused, keys, bad = list(copies), [], [], None
     try:
@@ -1473,10 +1536,10 @@ def send_queued(r):
             run("DELETE FROM drafts WHERE id=?", r["id"])
             return
         done = len(copies) - len(left)
-        why = why_failed(exc) + (f" It already went to {done}: only the missing ones are left here." if done else "")
+        why = why_failed(exc) + (tr(" It already went to {0}: only the missing ones are left here.", done) if done else "")
         run("UPDATE drafts SET state='draft', error=? WHERE id=?", why, r["id"])
         tell(user, "sendfail", id=r["id"], error=why)
-        notice(user, "A message didn't go out", why, "#/drafts")
+        notice(user, tr("A message didn't go out"), why, "#/drafts")
         return
     run("DELETE FROM drafts WHERE id=?", r["id"])
     try:
@@ -1513,9 +1576,10 @@ def clockwork():
                     run("UPDATE drafts SET state='sending' WHERE id=?", r["id"])
                 send_queued(r)
             for m in rows("SELECT * FROM msgs WHERE snooze>0 AND snooze<=?", now):
+                speaking.lang = lang_of(m["user"])
                 place(m, snooze=0, seen=0, sts=now)
                 tell(m["user"], "new", key=m["key"], **{"from": m["fname"], "subject": m["subject"], "folder": m["folder"], "back": True})
-                notice(m["user"], m["fname"], f"Back in the inbox: {m['subject']}", f"#/{m['folder']}/{quote(m['key'])}")
+                notice(m["user"], m["fname"], tr("Back in the inbox: {0}", m['subject']), f"#/{m['folder']}/{quote(m['key'])}")
             due = chores(now)
             if now - last_clean > 3600:
                 last_clean = now
@@ -1594,7 +1658,16 @@ class App(BaseHTTPRequestHandler):
         s = one("SELECT * FROM sessions WHERE id=? AND expires>?", hashlib.sha256(cookie.value.encode()).hexdigest(), time.time())
         if not s or s["pw"] != pw_mark(s["user"]):
             return None
+        speaking.lang = pick_lang(get_settings(s["user"])["lang"]) or speaking.lang
         return s
+
+    def language(self):
+        """For whoever hasn't chosen one in the settings: the choice on the sign-in page, else the browser's."""
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get("lang")
+        except CookieError:
+            cookie = None
+        return pick_lang(cookie.value if cookie else "") or pick_lang(self.headers.get("Accept-Language", "")) or host_lang()
 
     def length(self):
         try:
@@ -1609,6 +1682,7 @@ class App(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def guarded(self, fn):
+        speaking.lang = self.language()
         try:
             fn()
         except NeedPassword as e:
@@ -1620,7 +1694,7 @@ class App(BaseHTTPRequestHandler):
         except Exception:
             traceback.print_exc()
             try:
-                self.refuse("Something went wrong on the server. Try again.", 400)   # not 5xx: Cloudflare would hide it
+                self.refuse(tr("Something went wrong on the server. Try again."), 400)   # not 5xx: Cloudflare would hide it
             except Exception:
                 pass
 
@@ -1638,6 +1712,13 @@ class App(BaseHTTPRequestHandler):
             asset = ASSETS.get(path.rsplit("/", 1)[-1])
             if not asset:
                 return self.text(404, "not found")
+            if path == "/manifest.webmanifest":                 # asked for without cookies
+                speaking.lang = pick_lang(q.get("lang", "")) or speaking.lang
+                return self.respond(200, json.dumps({**json.loads(asset[1]), "name": tr("Mail"), "short_name": tr("Mail"), "lang": speaking.lang}, ensure_ascii=False), asset[0], cache="no-cache")
+            if path == "/sw.js":
+                self.session()                                  # for its language
+                said = {k: tr(k) for k in ("Mail", "There is something new in your mail.")}
+                return self.respond(200, f"const tr = (s) => ({json.dumps(said, ensure_ascii=False)})[s];\n" + asset[1].decode(), asset[0], cache="no-cache")
             cache = "public, max-age=31536000, immutable" if path.startswith("/assets/") and q.get("v") else "no-cache"
             return self.respond(200, asset[1], asset[0], cache=cache)
         if path == "/api/news":                      # the service worker, woken by an empty push
@@ -1651,18 +1732,26 @@ class App(BaseHTTPRequestHandler):
         s = self.session()
         if path == "/recover" and not s:
             return self.respond(200, step_page("ask"))
+        if path == "/" and pick_lang(q.get("lang", "")):          # a language chosen on the sign-in page
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.send_header("Set-Cookie", f"lang={pick_lang(q['lang'])}; Path=/; Max-Age=31536000; Secure; SameSite=Lax")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
         if path == "/":
-            return self.respond(200, ASSETS["app.html" if s else "login.html"][1].decode().replace("%DOMAIN%", html.escape(DOMAIN)).replace("%ERROR%", ""))
+            return self.respond(200, page("app.html" if s else "login.html").replace("%ERROR%", ""))
         if not path.startswith("/api/"):
             self.send_response(303)              # old addresses such as /sent and /compose
             self.send_header("Location", "/")
             self.send_header("Content-Length", "0")
             return self.end_headers()
         if not s:
-            return self.refuse("Your session has ended.", 401)
+            return self.refuse(tr("Your session has ended."), 401)
         user = s["user"]
         name = path[5:]
         if name == "boot":
+            if meta("lang:" + user) != self.language():
+                meta("lang:" + user, self.language())          # for what is written while no page is open
             return self.json(boot(s))
         if name == "list":
             off = int(q["offset"]) if q.get("offset", "").isdigit() else 0
@@ -1674,7 +1763,7 @@ class App(BaseHTTPRequestHandler):
             return self.json({**list_threads(user, folder, q.get("q", "")[:300], q.get("filter", ""), off), "counts": counts(user)})
         if name == "thread":
             t = thread_view(user, q.get("k"))
-            return self.json(t) if t else self.refuse("This message is no longer here.", 404)
+            return self.json(t) if t else self.refuse(tr("This message is no longer here."), 404)
         if name == "body":
             return self.body(user, q)
         if name == "file":
@@ -1684,7 +1773,7 @@ class App(BaseHTTPRequestHandler):
             raw = read_raw(m) if m else None
             if raw is None:
                 return self.text(404, "not found")
-            return self.respond(200, raw, "application/octet-stream", headers=[self.disposition("attachment", (safe_name(m["subject"]) or "message") + ".eml")])
+            return self.respond(200, raw, "application/octet-stream", headers=[self.disposition("attachment", (safe_name(m["subject"]) or tr("message")) + ".eml")])
         if name == "zip":
             return self.zip(user, q)
         if name == "files":
@@ -1771,7 +1860,7 @@ class App(BaseHTTPRequestHandler):
                     name, _, data = got
                     total += os.path.getsize(data) if isinstance(data, str) else len(data)
                     if total > 300 * MB or shutil.disk_usage(HOME).free < MIN_FREE_BYTES:
-                        raise Refuse("Too many files for a single ZIP.")
+                        raise Refuse(tr("Too many files for a single ZIP."))
                     base, n = name, 2
                     while name in used:
                         stem, dot, ext = base.rpartition(".")
@@ -1779,7 +1868,7 @@ class App(BaseHTTPRequestHandler):
                         n += 1
                     used.add(name)
                     z.write(data, name) if isinstance(data, str) else z.writestr(name, data)
-            self.head(200, "application/zip", os.path.getsize(path), headers=[self.disposition("attachment", "attachments.zip")])
+            self.head(200, "application/zip", os.path.getsize(path), headers=[self.disposition("attachment", tr("attachments.zip"))])
             with open(path, "rb") as f:
                 shutil.copyfileobj(f, self.wfile)
         finally:
@@ -1791,7 +1880,7 @@ class App(BaseHTTPRequestHandler):
         with lock:
             mine = streams.setdefault(user, set())
             if len(mine) >= 12:
-                return self.refuse("Too many windows open.", 429)
+                return self.refuse(tr("Too many windows open."), 429)
             mine.add(q)
         try:
             self.head(200, "text/event-stream; charset=utf-8", headers=[("X-Accel-Buffering", "no")])
@@ -1828,9 +1917,9 @@ class App(BaseHTTPRequestHandler):
             return entering(self, {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode("utf-8", "replace")).items()})
         s = self.session()
         if not s:
-            return self.refuse("Your session has ended.", 401)
+            return self.refuse(tr("Your session has ended."), 401)
         if not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), s["csrf"].encode()):
-            return self.refuse("Reload the page and try again.", 403)
+            return self.refuse(tr("Reload the page and try again."), 403)
         user = s["user"]
         if path == "/api/upload":
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
@@ -1838,7 +1927,7 @@ class App(BaseHTTPRequestHandler):
             limit = MAX_DRIVE_BYTES if drive else MAX_ATTACH_BYTES
             n = self.length()
             if n < 0 or n > limit:
-                return self.refuse(f"The file is over {limit // MB} MB.", 413)
+                return self.refuse(tr("The file is over {0} MB.", limit // MB), 413)
             folder = q.get("folder", "")
             up = add_upload(user, q.get("name", ""), self.headers.get("Content-Type", ""), self.rfile, drive, limit, n)
             if drive and folder:
@@ -1846,13 +1935,13 @@ class App(BaseHTTPRequestHandler):
             return self.json(up)
         n = self.length()
         if n < 0 or n > MAX_JSON_BYTES:
-            return self.refuse("Too large.", 413)
+            return self.refuse(tr("Too large."), 413)
         try:
             d = json.loads(self.rfile.read(n) or b"{}")
         except ValueError:
-            return self.refuse("Invalid request.")
+            return self.refuse(tr("Invalid request."))
         if not isinstance(d, dict):
-            return self.refuse("Invalid request.")
+            return self.refuse(tr("Invalid request."))
         name = path[5:] if path.startswith("/api/") else ""
         if name == "act":
             out = act(user, d)
@@ -1886,7 +1975,7 @@ class App(BaseHTTPRequestHandler):
                 n = run("UPDATE drafts SET state='draft', due=0 WHERE id=? AND user=? AND state='queued'", str(d.get("id")), user)
                 r = one("SELECT * FROM drafts WHERE id=? AND user=?", str(d.get("id")), user)
             if not n:
-                return self.refuse("It was already sent, it can't be undone.")
+                return self.refuse(tr("It was already sent, it can't be undone."))
             return self.json(draft_view(r))
         if name == "settings":
             return self.json(clean_settings(user, d))
@@ -1902,7 +1991,7 @@ class App(BaseHTTPRequestHandler):
             self.brake(user)
             if not check_pw(user, now):
                 self.missed(user)
-                raise Refuse("The current password isn't right.")
+                raise Refuse(tr("The current password isn't right."))
             with lock:
                 set_password(user, new)
                 run("UPDATE sessions SET pw=? WHERE id=?", pw_mark(user), s["id"])   # this window stays, the others leave
@@ -1917,7 +2006,7 @@ class App(BaseHTTPRequestHandler):
         with lock:
             attempts, last = failed.get(user, (0, 0))
         if attempts >= 5 and time.time() - last < 900:
-            raise Refuse("Too many attempts. Try again in 15 minutes.")
+            raise Refuse(tr("Too many attempts. Try again in 15 minutes."))
 
     @staticmethod
     def missed(user):
@@ -1936,19 +2025,18 @@ class App(BaseHTTPRequestHandler):
         user = f.get("user", "").strip().lower().split("@")[0]
 
         def again(message, code):
-            page = ASSETS["login.html"][1].decode().replace("%DOMAIN%", html.escape(DOMAIN))
-            self.respond(code, page.replace("%ERROR%", f'<p class="err" role="alert">{html.escape(message)}</p>'))
+            self.respond(code, page("login.html").replace("%ERROR%", f'<p class="err" role="alert">{html.escape(message)}</p>'))
         try:
             self.brake(user)
         except Refuse as e:
             return again(str(e), 429)
         if not check_pw(user, f.get("password", "")):
             self.missed(user)
-            return again("Wrong user or password.", 401)
+            return again(tr("Wrong user or password."), 401)
         with lock:
             failed.pop(user, None)
         if (load_accounts().get(user) or {}).get("off"):
-            return again("This account is turned off. Talk to the administrator.", 403)
+            return again(tr("This account is turned off. Talk to the administrator."), 403)
         after_password(self, user, bool(f.get("stay")))
 
     def receive(self):
@@ -1970,6 +2058,7 @@ class App(BaseHTTPRequestHandler):
         user, wanted = owner_of(local)
         if (DOMAIN and domain != DOMAIN) or not user:
             return self.text(404, "no such user")
+        speaking.lang = lang_of(user)
         try:
             key, rel = store_mail(user, "inbox", data)
         except Exception as exc:
@@ -2000,32 +2089,34 @@ class App(BaseHTTPRequestHandler):
 # ---------- command line ----------
 
 def ask_password():
-    pw = getpass.getpass("Password: ")
+    pw = getpass.getpass(tr("Password: "))
     if len(pw) < 8:
-        sys.exit("The password needs at least 8 characters.")
-    if getpass.getpass("Repeat: ") != pw:
-        sys.exit("The passwords don't match.")
+        sys.exit(tr("The password needs at least 8 characters."))
+    if getpass.getpass(tr("Repeat: ")) != pw:
+        sys.exit(tr("The passwords don't match."))
     return pw
 
 
 def serve():
     if len(SECRET) < 20:
-        sys.exit("Set MAIL_SECRET (20+ characters), the same as the Worker's SHARED_SECRET.")
+        sys.exit(tr("Set MAIL_SECRET (20+ characters), the same as the Worker's SHARED_SECRET."))
     if not DOMAIN:
-        sys.exit("Set MAIL_DOMAIN, for example example.com")
+        sys.exit(tr("Set MAIL_DOMAIN, for example example.com"))
     if not SMTP_PLAIN and not (SMTP_LOGIN and SMTP_KEY):
-        print("Warning: SMTP_LOGIN/SMTP_KEY are missing - receiving works, sending doesn't.", flush=True)
+        print(tr("Warning: SMTP_LOGIN/SMTP_KEY are missing - receiving works, sending doesn't."), flush=True)
     open_db()
     _db.create_function("fold", 1, fold, deterministic=True)
     upgrade_db()
     # a message caught mid-send by a crash may have gone out: never resend it alone
-    run("UPDATE drafts SET state='draft', error='The server stopped halfway through sending. Check your mail relay''s log to see whether it went out before you repeat it.' WHERE state='sending'")
+    for r in rows("SELECT id,user FROM drafts WHERE state='sending'"):
+        speaking.lang = lang_of(r["user"])
+        run("UPDATE drafts SET state='draft', error=? WHERE id=?", tr("The server stopped halfway through sending. Check your mail relay's log to see whether it went out before you repeat it."), r["id"])
     for f in os.listdir(STORE):
         if f.startswith("zip-") or f.endswith(".part"):
             os.remove(os.path.join(STORE, f))
     accounts = load_accounts()
     boss = ensure_admin()
-    print(f"Administrator: {boss}" if boss else "No administrator: choose one with  python ~/mail_app.py admin <name>", flush=True)
+    print(tr("Administrator: {0}", boss) if boss else tr("No administrator: choose one with  python ~/mail_app.py admin <name>"), flush=True)
     server = ThreadingHTTPServer(("127.0.0.1", PORT), App)
     server.daemon_threads = True
 
@@ -2034,7 +2125,7 @@ def serve():
             try:
                 n = sync(user)
                 if n:
-                    print(f"{user}: {n} messages indexed", flush=True)
+                    print(tr("{0}: {1} messages indexed", user, n), flush=True)
                     tell(user, "change")
             except Exception:
                 traceback.print_exc()
@@ -2045,7 +2136,7 @@ def serve():
     threading.Thread(target=push_worker, daemon=True).start()
     threading.Thread(target=catch_up, daemon=True).start()
     threading.Thread(target=clockwork, daemon=True).start()
-    print(f"PocketPost at http://127.0.0.1:{PORT}  ({len(accounts)} accounts, folder {HOME})", flush=True)
+    print(tr("PocketPost at http://127.0.0.1:{0}  ({1} accounts, folder {2})", PORT, len(accounts), HOME), flush=True)
     server.serve_forever()
 
 
@@ -2079,27 +2170,27 @@ def setup():
     """The first run: write the settings file, make the first account, say what comes next."""
     env = os.path.join(HOME, "env.sh")
     if os.path.exists(env) or os.path.exists(ACCOUNTS):
-        sys.exit(f"There is already a mailbox in {HOME}: nothing was changed. To update the app, use install.")
-    domain = input("Your domain (for example example.com): ").strip().lower().lstrip("@")
+        sys.exit(tr("There is already a mailbox in {0}: nothing was changed. To update the app, use install.", HOME))
+    domain = input(tr("Your domain (for example example.com): ")).strip().lower().lstrip("@")
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", domain):
-        sys.exit("That doesn't look like a domain.")
-    name = input("Name of the first account (the part before the @): ").strip().lower().split("@")[0]
+        sys.exit(tr("That doesn't look like a domain."))
+    name = input(tr("Name of the first account (the part before the @): ")).strip().lower().split("@")[0]
     if not USER_RE.match(name) or name in RESERVED:
-        sys.exit("Use lowercase letters without accents, numbers, dot, hyphen or _.")
+        sys.exit(tr("Use lowercase letters without accents, numbers, dot, hyphen or _."))
     salt, digest = hash_pw(ask_password())
-    print("To send mail you need an SMTP relay (Brevo, Mailgun, Amazon SES...). Leave the login empty to do it later.")
-    login = input("SMTP login: ").strip()
-    host = input(f"SMTP server [{SMTP_HOST}]: ").strip() or SMTP_HOST if login else SMTP_HOST
-    key = getpass.getpass("SMTP key or password: ").strip() if login else ""
+    print(tr("To send mail you need an SMTP relay (Brevo, Mailgun, Amazon SES...). Leave the login empty to do it later."))
+    login = input(tr("SMTP login: ")).strip()
+    host = input(tr("SMTP server [{0}]: ", SMTP_HOST)).strip() or SMTP_HOST if login else SMTP_HOST
+    key = getpass.getpass(tr("SMTP key or password: ")).strip() if login else ""
     secret = secrets.token_urlsafe(32)
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     with open(os.open(env, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
-        for k, v in (("MAIL_DOMAIN", domain), ("MAIL_SECRET", secret), ("SMTP_HOST", host), ("SMTP_PORT", str(SMTP_PORT)), ("SMTP_LOGIN", login), ("SMTP_KEY", key)):
+        for k, v in (("MAIL_DOMAIN", domain), ("MAIL_SECRET", secret), ("SMTP_HOST", host), ("SMTP_PORT", str(SMTP_PORT)), ("SMTP_LOGIN", login), ("SMTP_KEY", key), ("MAIL_LANG", host_lang())):
             f.write(f"export {k}={shlex.quote(v)}\n")
     save_accounts({name: {"salt": salt, "hash": digest, "admin": True}})
     for folder in SYSTEM:
         folder_dir(name, folder)
-    print(f"\nDone. {name}@{domain} is the administrator.\n\nThe Worker's SHARED_SECRET (also kept in {env}):\n\n    {secret}\n\nStart the mail with:\n\n    source {env} && python3 {os.path.abspath(__file__)} serve")
+    print(tr("\nDone. {0}@{1} is the administrator.\n\nThe Worker's SHARED_SECRET (also kept in {2}):\n\n    {3}\n\nStart the mail with:\n\n    source {4} && python3 {5} serve", name, domain, env, secret, env, os.path.abspath(__file__)))
 
 
 def install():
@@ -2107,14 +2198,14 @@ def install():
     home = os.path.expanduser("~")
     me, live, old = os.path.abspath(__file__), os.path.join(home, "mail_app.py"), os.path.join(home, "mail_app.old.py")
     if not os.path.exists(ACCOUNTS) or not os.path.exists(os.path.join(HOME, "env.sh")):
-        sys.exit(f"Couldn't find {ACCOUNTS} and env.sh: nothing was changed.")
+        sys.exit(tr("Couldn't find {0} and env.sh: nothing was changed.", ACCOUNTS))
     if me == live:
-        sys.exit("This file is already the installed one.")
+        sys.exit(tr("This file is already the installed one."))
     size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(HOME) for f in fs)
     if shutil.disk_usage(HOME).free < size + MIN_FREE_BYTES:
-        sys.exit("There is no space for the backup: nothing was changed.")
+        sys.exit(tr("There is no space for the backup: nothing was changed."))
     backup = os.path.join(home, time.strftime("mail-backup-%Y%m%d-%H%M%S.tgz"))
-    print("1/3 Backing up the mail...")
+    print(tr("1/3 Backing up the mail..."))
     with open(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f, tarfile.open(fileobj=f, mode="w:gz") as t:
         db = os.path.join(APPDIR, "mail.db")
         for d, _, fs in os.walk(HOME):
@@ -2135,7 +2226,7 @@ def install():
             t.add(copy, arcname="mail/.app/mail.db")
             os.remove(copy)
     print(f"    {backup}")
-    print("2/3 Swapping the app...")
+    print(tr("2/3 Swapping the app..."))
     if os.path.exists(live):
         shutil.copy2(live, old)
     shutil.copyfile(me, live + ".new")
@@ -2147,21 +2238,21 @@ def install():
         stop_leftover(live)
         time.sleep(1)
         subprocess.run(["tmux", "new-session", "-d", "-s", "mail", f"bash -c 'source ~/mail/env.sh && {sys.executable} ~/mail_app.py serve; echo; echo \"[mail stopped - press Enter]\"; read'"], check=True)
-    print("3/3 Restarting only the mail...")
+    print(tr("3/3 Restarting only the mail..."))
     restart()
     if healthy():
-        print("\nDone. Open https://inbox." + (DOMAIN or "your-domain") + " and sign in with the same password.")
+        print(tr("\nDone. Open https://inbox.") + (DOMAIN or tr("your-domain")) + tr(" and sign in with the same password."))
         boss = next((u for u, a in load_accounts().items() if a.get("admin")), "")
-        print(f"The account {boss} manages the others. To change that: python ~/mail_app.py admin <name>" if boss else "Choose who manages the accounts with: python ~/mail_app.py admin <name>")
+        print(tr("The account {0} manages the others. To change that: python ~/mail_app.py admin <name>", boss) if boss else tr("Choose who manages the accounts with: python ~/mail_app.py admin <name>"))
         return
-    print("\nThe new version didn't start. What it said:")
+    print(tr("\nThe new version didn't start. What it said:"))
     said = subprocess.run(["tmux", "capture-pane", "-p", "-t", "=mail:"], capture_output=True, text=True)
     print(said.stdout.strip())
     if os.path.exists(old):
         shutil.copyfile(old, live)
         restart()
-        print("The previous version is back, and it works." if healthy(new=False) else
-              "The previous version is back, but it didn't answer either. Look with: tmux attach -t mail")
+        print(tr("The previous version is back, and it works.") if healthy(new=False) else
+              tr("The previous version is back, but it didn't answer either. Look with: tmux attach -t mail"))
     sys.exit(1)
 
 
@@ -2177,7 +2268,7 @@ def main():
     accounts = load_accounts()
     if cmd in ("admin", "no2fa"):
         if arg not in accounts:
-            sys.exit(f"{arg or '?'} doesn't exist.")
+            sys.exit(tr("{0} doesn't exist.", arg or '?'))
         if cmd == "admin":
             accounts[arg]["admin"] = True
             accounts[arg].pop("off", None)
@@ -2185,31 +2276,31 @@ def main():
             for k in ("totp", "totp_last", "backup"):
                 accounts[arg].pop(k, None)
         save_accounts(accounts)
-        print(f"{arg} is now an administrator." if cmd == "admin" else f"{arg}'s authenticator is off.")
+        print(tr("{0} is now an administrator.", arg) if cmd == "admin" else tr("{0}'s authenticator is off.", arg))
         return
     if cmd in ("adduser", "passwd", "deluser"):
         if not USER_RE.match(arg):
-            sys.exit("Invalid name: use lowercase letters, numbers, '.', '-' or '_'.")
+            sys.exit(tr("Invalid name: use lowercase letters, numbers, '.', '-' or '_'."))
         if cmd == "adduser" and arg in accounts:
-            sys.exit(f"{arg} already exists. Use: passwd {arg}")
+            sys.exit(tr("{0} already exists. Use: passwd {1}", arg, arg))
         if cmd in ("passwd", "deluser") and arg not in accounts:
-            sys.exit(f"{arg} doesn't exist.")
+            sys.exit(tr("{0} doesn't exist.", arg))
         if cmd == "deluser":
             del accounts[arg]
             save_accounts(accounts)
-            print(f"Account {arg} removed. The emails are still in {os.path.join(HOME, arg)}")
+            print(tr("Account {0} removed. The emails are still in {1}", arg, os.path.join(HOME, arg)))
             return
         salt, digest = hash_pw(ask_password())
         accounts[arg] = {**accounts.get(arg, {}), "salt": salt, "hash": digest}
         save_accounts(accounts)
         for name in SYSTEM:
             folder_dir(arg, name)
-        print(f"Done: {arg}@{DOMAIN or '<MAIL_DOMAIN>'}")
+        print(tr("Done: {0}@{1}", arg, DOMAIN or '<MAIL_DOMAIN>'))
     elif cmd == "users":
         for name in sorted(accounts):
             print(f"{name}@{DOMAIN}")
         if not accounts:
-            print("There are no accounts yet. Create one: python mail_app.py adduser <name>")
+            print(tr("There are no accounts yet. Create one: python mail_app.py adduser <name>"))
     else:
         sys.exit(__doc__)
 

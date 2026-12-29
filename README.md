@@ -22,7 +22,7 @@ Running a mail server at home usually fails for two reasons: home connections bl
 - **Privacy:** remote pictures are blocked until you ask for them, message HTML runs in a sandbox, and there is no tracking.
 - **Extra addresses:** `you+shop@your-domain` works at once, and you can make separate addresses and switch each one off later.
 - **Phones:** it can be added to the home screen, sends notifications and has a dark theme.
-- **Languages:** English and Portuguese. A [new language](CONTRIBUTING.md#translations) is one file.
+- **Languages:** English and Portuguese. Each person picks their own, and one installation serves them all. A [new language](CONTRIBUTING.md#translations) is one file.
 
 | Files | Calendar | On a phone |
 | --- | --- | --- |
