@@ -55,16 +55,16 @@ def languages(wanted):
 
 
 def build():
-    names = sorted(n for n in os.listdir(src) if n.rsplit(".", 1)[-1] in TYPES and not n.startswith("extra."))
-    page = texts("app.js", "extra.js")
-    server = texts("server.py", "extra.py", "accounts.py", "sw.js", *(n for n in names if n.endswith(".html")))
+    names = sorted(n for n in os.listdir(src) if n.rsplit(".", 1)[-1] in TYPES and not n.startswith(("extra.", "filters.")))
+    page = texts("app.js", "extra.js", "filters.js")
+    server = texts("server.py", "extra.py", "filters.py", "accounts.py", "sw.js", *(n for n in names if n.endswith(".html")))
     langs = languages(page | server)
     if "--check" in sys.argv:
         return
     raw = {n: read(n) for n in names}
     assert b"//@EXTRA@" in raw["app.js"]
-    raw["app.js"] = raw["app.js"].replace(b"//@EXTRA@", read("extra.js"))
-    raw["app.css"] += read("extra.css")
+    raw["app.js"] = raw["app.js"].replace(b"//@EXTRA@", read("extra.js") + read("filters.js"))
+    raw["app.css"] += read("extra.css") + read("filters.css")
     for code, x in {"en": {"locale": "en-GB", "text": {}}, **langs}.items():
         said = {"code": code, "locale": x["locale"], "text": {t: s for t, s in x["text"].items() if t in page}}
         raw[f"lang-{code}.js"] = f"window.LANG = {json.dumps(said, ensure_ascii=False)};\n".encode()
@@ -86,7 +86,7 @@ def build():
         lines.append(f"LANGS[{code!r}] = json.loads({pack(json.dumps(said, ensure_ascii=False).encode())})")
     code = read("server.py").decode()
     assert "#@ASSETS@" in code and "#@EXTRA@" in code
-    code = code.replace("#@EXTRA@", (read("extra.py") + read("accounts.py")).decode()).replace("#@ASSETS@", "\n".join(lines))
+    code = code.replace("#@EXTRA@", (read("filters.py") + read("extra.py") + read("accounts.py")).decode()).replace("#@ASSETS@", "\n".join(lines))
     out = os.path.join(here, "dist", "mail_app.py")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:

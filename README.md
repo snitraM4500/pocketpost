@@ -15,6 +15,7 @@ Running a mail server at home usually fails for two reasons: home connections bl
 ## What it does
 
 - **Mail:** conversations, live updates, search with operators, folders, tags, rules, snooze, scheduled sending, undo send, templates, signatures, an away reply and keyboard shortcuts.
+- **Filters:** build a search from conditions (people, words, attachments, dates, size, state, folders, tags), group them, see the matches while you build, and save it to the menu. The same builder makes rules for new mail, with several actions, and can run them on the mail you already have.
 - **Spam:** a filter that learns from what you mark, checks SPF, DKIM and DMARC, and tells you why it stopped a message.
 - **Attachments:** a page with every file you were ever sent, sorted by type and by person, with previews for pictures, PDF and Office documents.
 - **Accounts:** an administrator page to create, pause and remove mailboxes, password recovery through a second address, and optional two-step sign-in with an authenticator app.
@@ -23,6 +24,8 @@ Running a mail server at home usually fails for two reasons: home connections bl
 - **Extra addresses:** `you+shop@your-domain` works at once, and you can make separate addresses and switch each one off later.
 - **Phones:** it can be added to the home screen, sends notifications and has a dark theme.
 - **Languages:** English and Portuguese. Each person picks their own, and one installation serves them all. A [new language](CONTRIBUTING.md#translations) is one file.
+
+![The filter: conditions for sender and attachments, and the messages they find](docs/screenshots/filter.png)
 
 | Files | Calendar | On a phone |
 | --- | --- | --- |

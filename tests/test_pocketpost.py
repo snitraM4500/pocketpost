@@ -378,6 +378,127 @@ class Rest(unittest.TestCase):
             self.assertEqual(request("GET", "/api/" + path)[0], 401)
 
 
+class Filters(unittest.TestCase):
+    """A mailbox of its own, so every count is exact."""
+    @classmethod
+    def setUpClass(cls):
+        alice = Browser("alice")
+        alice.post("admin", do="unlock", password=PASSWORD)
+        password = alice.post("admin", do="create", user="vera")[1]["password"]
+        b = Browser()
+        b.form("/login", user="vera", password=password)
+        b.step(a="my own password", b="my own password")
+        cls.me = Browser("vera", "my own password")
+        welcome = cls.me.list()[0]
+        cls.me.post("act", keys=welcome["keys"], do="move", value="trash")
+        for args in (dict(sender="João Reis <joao@school.example>", subject="Relatório final", text="The year in\nnumbers", files=[("report.pdf", b"%PDF-1.4", "application/pdf")]),
+                     dict(sender="Ana Lima <ana@school.example>", subject="Photos 100%", text="From the trip", files=[("lake.png", b"\x89PNG" + b"x" * 1_500_000, "image/png")]),
+                     dict(sender="Shop <news@shop.example>", subject="Big sale", text="Only today", List_Unsubscribe="<https://shop.example/u>"),
+                     dict(sender="Joao Costa <jc@other.example>", subject="Lunch", text="At noon?")):
+            assert deliver(mail(to="vera", **args), to="vera") == 200
+        wait(lambda: len(cls.me.list()) == 4)
+
+    def found(self, *rules, match="all"):
+        d = {"match": match, "rules": list(rules)}
+        got = self.me.get("list?" + urlencode({"q": json.dumps(d)}))
+        self.assertEqual(self.me.post("try", filter=d)[1]["threads"], len(got["items"]))
+        self.assertEqual(got["found"], len(got["items"]))
+        return sorted(m["subject"].split()[0] for m in got["items"])
+
+    def typed(self, q):
+        return sorted(m["subject"].split()[0] for m in self.me.get("list?" + urlencode({"q": q}))["items"])
+
+    def test_conditions(self):
+        c = lambda f, op, *v: {"f": f, "op": op, "v": list(v)}
+        everything = ["Big", "Lunch", "Photos", "Relatório"]
+        for rule, want in (
+            (c("from", "has", "joao"), ["Lunch", "Relatório"]), (c("from", "not", "joao"), ["Big", "Photos"]), (c("from", "is", "@school.example"), ["Photos", "Relatório"]),
+            (c("from", "is", "joao@school.example"), ["Relatório"]), (c("from", "is", "ana lima"), ["Photos"]), (c("from", "isnt", "news@shop.example"), ["Lunch", "Photos", "Relatório"]),
+            (c("from", "has", "ana", "shop"), ["Big", "Photos"]), (c("to", "is", "vera@example.com"), everything), (c("to", "is", "era@example.com"), []), (c("to", "starts", "vera"), everything),
+            (c("with", "has", "costa"), ["Lunch"]), (c("subject", "starts", "RELATORIO"), ["Relatório"]), (c("subject", "ends", "sale"), ["Big"]), (c("subject", "is", "lunch"), ["Lunch"]),
+            (c("subject", "has", "100%"), ["Photos"]), (c("subject", "has", "%"), ["Photos"]), (c("text", "has", "year in numbers"), ["Relatório"]), (c("text", "all", "trip", "photos"), ["Photos"]), (c("text", "all", "trip", "lunch"), []),
+            (c("file", "ends", ".pdf"), ["Relatório"]), (c("file", "not", "lake"), ["Big", "Lunch", "Relatório"]), (c("files", "any"), ["Photos", "Relatório"]), (c("files", "none"), ["Big", "Lunch"]), (c("files", "kind", "image"), ["Photos"]),
+            ({"f": "size", "op": "over", "v": 1.5}, ["Photos"]), ({"f": "size", "op": "under", "v": 1}, ["Big", "Lunch", "Relatório"]),
+            ({"f": "news", "v": True}, ["Big"]), ({"f": "read", "v": True}, []), ({"f": "read", "v": False}, everything), ({"f": "me", "v": True}, everything), ({"f": "known", "v": True}, []), ({"f": "replied", "v": False}, everything),
+            ({"f": "date", "op": "last", "v": [1, "d"]}, everything), ({"f": "date", "op": "older", "v": [1, "d"]}, []), ({"f": "date", "op": "this", "v": "day"}, everything), ({"f": "date", "op": "this", "v": "yesterday"}, []),
+            ({"f": "date", "op": "on", "v": time.strftime("%Y-%m-%d")}, everything), ({"f": "date", "op": "before", "v": time.strftime("%Y-%m-%d")}, []), ({"f": "date", "op": "between", "v": ["2001-01-01", "2002-01-01"]}, []),
+            (c("weekday", "in", time.localtime().tm_wday), everything), (c("weekday", "in", (time.localtime().tm_wday + 2) % 7), []), (c("hour", "between", time.localtime().tm_hour, time.localtime().tm_hour + 1), everything),
+            (c("folder", "in", "trash"), ["Welcome"]), (c("folder", "not", "inbox"), []), (c("folder", "not", "archive"), everything),
+        ):
+            with self.subTest(rule):
+                self.assertEqual(self.found(rule), want)
+
+    def test_groups(self):
+        joao, pdf, sale = {"f": "from", "op": "has", "v": ["joao"]}, {"f": "files", "op": "kind", "v": ["pdf"]}, {"f": "subject", "op": "has", "v": ["sale"]}
+        self.assertEqual(self.found(joao, pdf), ["Relatório"])
+        self.assertEqual(self.found(pdf, sale, match="any"), ["Big", "Relatório"])
+        self.assertEqual(self.found(joao, sale, match="none"), ["Photos"])
+        self.assertEqual(self.found({"match": "any", "rules": [joao, sale]}, {"match": "none", "rules": [pdf]}), ["Big", "Lunch"])
+        self.assertEqual(self.found({"f": "from", "op": "has", "v": [" "]}, {"f": "nonsense"}, {"f": "date", "op": "on", "v": "2026-99-99"}, joao), ["Lunch", "Relatório"])
+
+    def test_typed(self):
+        for q, want in (("joao", ["Lunch", "Relatório"]), ("joao -lunch", ["Relatório"]), ("lunch OR sale", ["Big", "Lunch"]), ('"year in numbers"', ["Relatório"]), ("from:ana", ["Photos"]), ("de:ana tem:imagem", ["Photos"]),
+                        ("-from:ana has:attachment", ["Relatório"]), ("has:pdf", ["Relatório"]), ("larger:1mb", ["Photos"]), ("maior:1,2", ["Photos"]), ("newer:7d is:newsletter", ["Big"]), ("older:1w", []), ("in:lixo", ["Welcome"]), ("is:unread joao noon", ["Lunch"]), ("nothing:like this", [])):
+            with self.subTest(q):
+                self.assertEqual(self.typed(q), want)
+        got = self.me.get("list?" + urlencode({"q": "trip photos from:ana"}))["filter"]         # what the page shows as chips
+        self.assertEqual(got["rules"], [{"f": "text", "op": "all", "v": ["trip", "photos"]}, {"f": "from", "op": "has", "v": ["ana"]}])
+
+    def test_junk_never_breaks_the_list(self):
+        for q in ('{', '{"rules": 5}', '{"rules": [1, {"f": "size", "v": "x"}, {"f": "tag", "v": 7}, {"f": "hour", "v": [1]}]}', "[" * 5000, '{"a":' * 900, "-", "OR OR", 'from:"', "size:>1", "before:99999-99-99", "older:999999999999d"):
+            self.assertEqual(self.me.raw("GET", "/api/list?" + urlencode({"q": q}))[0], 200, q[:40])
+        deep = {"f": "read", "v": False}
+        for _ in range(30):
+            deep = {"rules": [deep]}
+        self.assertEqual(self.me.post("try", filter=deep)[0], 200)
+
+    def test_saved_search(self):
+        s = self.me.post("settings", saved=[{"name": "From João", "filter": {"match": "all", "rules": [{"f": "from", "op": "has", "v": ["joao"]}]}}, {"name": "empty", "filter": {}}])[1]["saved"]
+        self.assertEqual([x["name"] for x in s], ["From João"])
+        got = self.me.get("list?f=" + s[0]["id"])
+        self.assertEqual((got["found"], got["counts"]["unread"][s[0]["id"]]), (2, 2))
+        self.assertEqual(self.me.get(f"list?f={s[0]['id']}&filter=files")["found"], 1)
+        self.me.post("settings", saved=[])
+        self.assertEqual(self.me.get("list?f=" + s[0]["id"])["items"], [])
+
+    def test_rules(self):
+        me, rule = self.me, lambda words, *then, **more: {"if": {"match": "all", "rules": [{"f": "subject", "op": "has", "v": [words]}]}, "then": [{"do": d, "v": v} for d, v in then], **more}
+        self.addCleanup(me.post, "settings", auto=[])
+        folder, label = me.post("folder", do="create", name="Bills")[1]["id"], me.post("folder", do="create", name="Pay", files=2)[1]["id"]
+        self.assertEqual(me.post("settings", auto=[rule("x")])[0], 400)
+        self.assertEqual(me.post("settings", auto=[{"if": {}, "then": [{"do": "star"}]}])[0], 400)
+        me.post("settings", auto=[rule("bill", ("move", folder), ("tag", label), ("star", ""), stop=True), rule("bill", ("trash", "")), rule("off", ("trash", ""), on=False), rule("gone", ("move", "f-gone")), rule("prize", ("nospam", ""))])
+        for subject in ("Bill 7", "off", "gone"):
+            deliver(mail("a@b.co", subject, to="vera"), to="vera")
+        spam = dict(html='<a href="http://185.2.3.4/x">www.bank.com</a>', Authentication_Results="mx.cloudflare.net; dkim=none; dmarc=fail; spf=fail")
+        deliver(mail('"support@bank.com" <x@promo.example>', "URGENT!!! ACCOUNT BLOCKED prize", "Verify your account now. Act now.", to="vera", **spam), to="vera")
+        deliver(mail('"support@bank.com" <x@promo.example>', "URGENT!!! ACCOUNT BLOCKED", "Verify your account now. Act now.", to="vera", **spam), to="vera")
+        m = wait(lambda: me.find("Bill 7", folder))
+        self.assertEqual((m["star"], m["tags"]), (1, [label]))
+        wait(lambda: me.find("off") and me.find("gone") and me.find("URGENT!!! ACCOUNT BLOCKED prize") and me.find("URGENT!!! ACCOUNT BLOCKED", "spam"))
+        t = me.post("try", rule=True, keys=True, filter=rule("bill")["if"])[1]
+        self.assertEqual((t["n"], t["keys"]), (1, [m["key"]]))
+        for subject in ("Bill 7", "off", "gone", "URGENT!!! ACCOUNT BLOCKED prize"):
+            for f in (folder, "inbox"):
+                if x := me.find(subject, f):
+                    me.post("act", keys=x["keys"], do="move", value="spam")
+
+    def test_old_rules_still_work(self):
+        """Version 2 wrote them another way."""
+        import sqlite3
+        self.me.post("settings", theme="dark")
+        db = sqlite3.connect(os.path.join(home, ".app", "mail.db"), timeout=10)
+        old = json.loads(db.execute("SELECT data FROM settings WHERE user='vera'").fetchone()[0])
+        self.addCleanup(self.me.post, "settings", auto=[])
+        with db:
+            db.execute("UPDATE settings SET data=? WHERE user='vera'", (json.dumps({**{k: v for k, v in old.items() if k != "auto"}, "rules": [{"field": "any", "text": "Quarterly", "do": "archive", "folder": ""}]}),))
+        db.close()
+        deliver(mail("a@b.co", "x", "the quarterly numbers", to="vera"), to="vera")
+        m = wait(lambda: self.me.find("x", "archive"))
+        self.assertEqual(self.me.get("boot")["settings"]["auto"][0]["then"], [{"do": "archive", "v": ""}])
+        self.me.post("act", keys=m["keys"], do="move", value="spam")
+
+
 class Setup(unittest.TestCase):
     def test_first_run(self):
         """Answer the questions on a real terminal, then check what was written."""

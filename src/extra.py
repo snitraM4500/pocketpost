@@ -856,7 +856,7 @@ def arrived(user, key, msg, rcpt, wanted):
         return
     guest_answered(user, m, msg)
     vacation(user, m, msg)
-    if not m["seen"] and m["folder"] not in ("trash", "archive"):
+    if not m["seen"] and m["folder"] not in ("trash", "archive") and (user, key) not in hushed:
         notice(user, m["fname"] or tr("New mail"), m["subject"] or tr("(no subject)"), f"#/{m['folder']}/{quote(key)}", m["faddr"])
 
 
@@ -1543,7 +1543,7 @@ def preview(user, q):
 GETS = {"contacts": lambda u, q: contact_list(u), "calendar": calendar_view, "tasks": lambda u, q: task_list(u), "newsletters": lambda u, q: newsletters(u), "preview": preview,
         "pushkey": lambda u, q: {"key": vapid()[1]}}
 POSTS = {"contact": contact_action, "event": event_action, "task": task_action, "note": note_action, "alias": alias_action, "invite": answer_invite, "push": push_action,
-         "unsubscribe": unsubscribe, "sweep": sweep, "import": start_import, "feed": feed_action,
+         "unsubscribe": unsubscribe, "sweep": sweep, "import": start_import, "try": try_filter, "feed": feed_action,
          "follow": lambda u, d: follow(u, str(d.get("key") or ""), d.get("days"))}
 
 

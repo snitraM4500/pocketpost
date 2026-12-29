@@ -157,7 +157,7 @@ const S = { view: "mail", folder: "inbox", q: "", filter: "", items: [], more: f
 const go = (x) => { if (location.hash === x) route(); else location.hash = x; };
 const listHash = () => S.q ? "#/search/" + encodeURIComponent(S.q) : "#/" + S.folder;
 const folderInfo = (id) => B.folders.find((f) => f.id === id);
-const folderName = (id) => (SYS.find((s) => s[0] === id) || [])[1] || folderInfo(id)?.name || tr("Folder");
+const folderName = (id) => (SYS.find((s) => s[0] === id) || [])[1] || folderInfo(id)?.name || B.settings.saved.find((s) => s.id === id)?.name || tr("Folder");
 
 let routed = 0;
 async function route() {
@@ -174,10 +174,10 @@ async function route() {
     Q.at = b; return drawContacts(was === a);
   }
   const q = a === "search" ? b : "", folder = q ? S.folder : (a || "inbox"), open = c && q ? c : q ? null : b || null;
-  const same = S.view === "mail" && S.q === q && S.folder === folder && S.items.length && $(".panes");
+  const same = S.view === "mail" && S.q === q && S.folder === folder && S.items.length && !S.editSaved && $(".panes");
   Object.assign(S, { view: "mail", q, folder, open });
-  if (q || document.activeElement !== searchBox) { searchBox.value = q; clearQ.hidden = !q; }
-  if (!same) { S.sel.clear(); S.filter = ""; S.items = []; S.cursor = -1; drawSide(); drawMail(); await load(); if (my !== routed) return; }
+  if (q || document.activeElement !== searchBox) { searchBox.value = boxText(q); clearQ.hidden = !q; }
+  if (!same) { S.sel.clear(); S.every = null; S.asked = null; S.filter = ""; S.items = []; if (q) remember(q); S.cursor = -1; drawSide(); drawMail(); await load(); if (my !== routed) return; if (S.editSaved) { S.editSaved = false; openFilter(); } }
   drawReader();
 }
 
@@ -196,6 +196,7 @@ function frame() {
       h("div", { class: "end" }, live, h("button", { type: "button", class: "ib", "aria-label": tr("Account and settings"), onclick: (e) => accountMenu(e.currentTarget) }, stamp({ name: B.settings.name || B.user, addr: B.user })))),
     side, main, h("div", { class: "scrim", onclick: () => shell.classList.remove("open") }),
     h("button", { type: "button", class: "btn primary fab", onclick: () => compose() }, icon("draft"), tr("Compose")));
+  searchHelpers($("form.search", shell));
   $("#app").replaceChildren(shell); document.body.append(toasts);
 }
 const accountMenu = (at) => menu(at, [{ title: `${B.user}@${B.domain}` }, { label: tr("Settings"), icon: "gear", run: () => settings() }, { label: tr("Rules and filters"), icon: "tag", run: () => settings("rules") },
@@ -208,7 +209,7 @@ function drawSide() {
   if (dragging) { if (!sideLater) { sideLater = true; released().then(() => { sideLater = false; drawSide(); }); } return; }
   const c = B.counts;
   // unchanged: leave it alone, or a click that lands during a refresh would be lost
-  const now = JSON.stringify([c, B.folders, S.view, S.folder, !!S.q, B.storage.used]); if (now === sideNow) return; sideNow = now;
+  const now = JSON.stringify([c, B.folders, B.settings.saved, S.view, S.folder, !!S.q, B.storage.used]); if (now === sideNow) return; sideNow = now;
   const row = ([id, label, ic], f) => {
     const un = id === "drafts" || id === "outbox" || id === "snoozed" ? 0 : c.unread[id] || 0, tot = ["drafts", "outbox", "snoozed", "waiting"].includes(id) ? c.total[id] || 0 : 0;
     const a = h("a", { class: "nav" + (S.view === "mail" && !S.q && S.folder === id ? " on" : ""), href: "#/" + id, "aria-current": S.view === "mail" && S.folder === id ? "page" : null, onclick: () => { shell.classList.remove("open"); if (location.hash === "#/" + id) load(); } },
@@ -221,6 +222,8 @@ function drawSide() {
     ...SYS.filter(([id]) => !["snoozed", "outbox", "waiting"].includes(id) || c.total[id] || S.folder === id).map((s) => row(s)),
     h("h2", {}, tr("More")),
     ...[...APPS, ...(B.admin ? [["accounts", tr("Accounts"), "shield"]] : [])].map(([id, l, ic]) => { const on = S.view === (id === "files" ? "files" : id), n = id === "calendar" ? c.total.tasks : 0; return h("a", { class: "nav" + (on ? " on" : ""), href: "#/" + id, "aria-current": on ? "page" : null, onclick: () => shell.classList.remove("open") }, icon(ic), h("span", {}, l), n ? h("b", { "aria-label": plural(n, tr("task for today"), tr("tasks for today")) }, n) : ""); }),
+    h("h2", {}, tr("Saved searches"), ib("plus", tr("New saved search"), () => openFilter(emptyFilter()))),
+    ...B.settings.saved.map((s) => h("div", { class: "navrow" }, row([s.id, s.name], s), ib("more", tr("Options for {0}", s.name), (e) => savedMenu(e.currentTarget, s)))),
     h("h2", {}, tr("My folders"), ib("plus", tr("New folder"), () => newFolder(0))),
     ...mails.map((f) => h("div", { class: "navrow" }, row([f.id, f.name], f), ib("more", tr("Options for {0}", f.name), (e) => folderMenu(e.currentTarget, f)))),
     mails.length ? "" : h("p", { class: "hint", style: { padding: "0 .7rem" } }, tr("Create folders and drag messages into them.")),
@@ -283,6 +286,7 @@ const load = attempt(async (quiet, next) => {
     if (quiet) await released();
     if (my !== loads || S.view !== "mail") return;
     const known = new Set(next ? S.items.map((i) => i.tid || i.id) : []);
+    if (!next && !quiet) S.every = null; if (!next) { S.asked = r.filter || null; S.found = r.found; }
     S.items = next ? S.items.concat(r.items.filter((i) => !known.has(i.tid || i.id))) : r.items; S.more = r.more; B.counts = r.counts;
     drawRows(); drawSide(); drawHead();
   } catch (e) {
@@ -291,23 +295,23 @@ const load = attempt(async (quiet, next) => {
   } finally { if (my === loads) S.busy = false; }
 });
 const allKeys = (items) => items.flatMap((i) => i.keys);
-const picked = () => S.items.filter((i) => S.sel.has(i.tid));
-const clearSel = () => { S.sel.clear(); drawRows(); drawHead(); };
+const picked = () => S.every ? [S.every] : S.items.filter((i) => S.sel.has(i.tid));
+const clearSel = () => { S.sel.clear(); S.every = null; drawRows(); drawHead(); };
 const isDraftList = () => !S.q && (S.folder === "drafts" || S.folder === "outbox");
 
 function drawHead() {
   const f = folderInfo(S.folder), it = picked();
   if (it.length) {
-    listHead.replaceChildren(ib("x", tr("Clear selection"), clearSel), h("h1", {}, plural(it.length, tr("selected##one"), tr("selected##several"))), ...actionBar(it, true));
+    listHead.replaceChildren(ib("x", tr("Clear selection"), clearSel), h("h1", { title: plural(S.every?.n || it.length, tr("selected##one"), tr("selected##several")) }, String(S.every?.n || it.length), h("span", { class: "selw" }, " " + plural(S.every?.n || it.length, tr("selected##one"), tr("selected##several")).replace(/^\S+\s/, ""))), ...actionBar(it, true));
   } else {
-    const total = S.q ? null : B.counts.total[S.folder];
+    const saved = isSaved(), total = S.asked ? S.found : B.counts.total[S.folder];
     listHead.replaceChildren(h("h1", {}, S.q ? tr("Results") : folderName(S.folder), total ? h("span", { class: "n" }, " " + total.toLocaleString(LOC)) : ""),
       !S.q && ["spam", "trash"].includes(S.folder) && S.items.length ? btn(tr("Empty it"), emptyFolder, "small danger") : "",
-      f ? ib("more", tr("Folder options"), (e) => folderMenu(e.currentTarget, f)) : "", S.q ? ib("search", tr("Search help"), searchHelp) : "", ib("refresh", tr("Refresh"), () => load(true)));
+      f ? ib("more", tr("Folder options"), (e) => folderMenu(e.currentTarget, f)) : "", saved ? ib("more", tr("Options for {0}", saved.name), (e) => savedMenu(e.currentTarget, saved)) : "", S.q ? ib("search", tr("Search help"), searchHelp) : "", ib("refresh", tr("Refresh"), () => load(true)));
   }
   chipBox.hidden = isDraftList();
-  chipBox.replaceChildren(h("button", { type: "button", class: "chip", onclick: () => { const all = S.sel.size === S.items.length && S.items.length; S.sel = new Set(all ? [] : S.items.map((i) => i.tid)); drawRows(); drawHead(); } }, S.sel.size && S.sel.size === S.items.length ? tr("None") : tr("Select all")),
-    ...[["unread", tr("Unread")], ["files", tr("With attachments")], ["star", tr("Starred")]].map(([k, l]) => h("button", { type: "button", class: "chip" + (S.filter === k ? " on" : ""), "aria-pressed": S.filter === k, onclick: () => { S.filter = S.filter === k ? "" : k; S.sel.clear(); load(); } }, l)));
+  chipBox.replaceChildren(h("button", { type: "button", class: "chip ic", onclick: () => openFilter() }, icon("sliders"), tr("Filter")), ...filterChips(), h("button", { type: "button", class: "chip", onclick: () => { const all = S.sel.size === S.items.length && S.items.length; S.every = null; S.sel = new Set(all ? [] : S.items.map((i) => i.tid)); drawRows(); drawHead(); } }, S.sel.size && S.sel.size === S.items.length ? tr("None") : tr("Select all")),
+    ...(S.asked ? [] : [["unread", tr("Unread")], ["files", tr("With attachments")], ["star", tr("Starred")]].map(([k, l]) => h("button", { type: "button", class: "chip" + (S.filter.split(",").includes(k) ? " on" : ""), "aria-pressed": String(S.filter.split(",").includes(k)), onclick: () => { const on = S.filter.split(",").filter(Boolean); S.filter = (on.includes(k) ? on.filter((x) => x !== k) : [...on, k]).join(","); S.sel.clear(); S.every = null; load(); } }, l))));
 }
 const emptyFolder = attempt(async () => {
   if (!await ask(tr("Empty {0}?", folderName(S.folder)), tr("Every message in here is deleted for good."), tr("Delete for good"), true)) return;
@@ -317,10 +321,11 @@ const emptyFolder = attempt(async () => {
 function drawRows() {
   if (!rowsBox) return;
   if (!S.items.length) {
-    const [t, d] = S.q ? [tr("Nothing found"), tr("Try another word, or from:name, subject:word, has:attachment.")] : S.filter ? [tr("Nothing with this filter"), tr("Turn the filter off to see the rest.")] : EMPTY[S.folder] || [tr("Empty folder"), tr("Drag messages here, or use Move.")];
+    const [t, d] = S.asked ? [tr("Nothing found"), S.asked.rules.length > 1 ? tr("Remove a condition above to find more.") : tr("Try another word, or use the filter.")] : S.filter ? [tr("Nothing with this filter"), tr("Turn the filter off to see the rest.")] : EMPTY[S.folder] || [tr("Empty folder"), tr("Drag messages here, or use Move.")];
     rowsBox.replaceChildren(h("div", { class: "empty" }, h("img", { src: "/assets/icon.svg", alt: "" }), h("h2", {}, t), h("p", {}, d))); return;
   }
   const top = rowsBox.scrollTop, out = []; let last = "";
+  if (S.sel.size && S.sel.size === S.items.length && (S.more || S.every)) out.push(h("div", { class: "allbar" }, S.every ? tr("Everything is selected, {0}.", plural(S.every.n, tr("message"), tr("messages"))) : tr("The {0} on screen are selected.", S.items.length), h("button", { type: "button", class: "link", onclick: () => S.every ? clearSel() : selectEvery() }, S.every ? tr("Clear selection") : tr("Select everything here"))));
   if (!S.q && S.folder === "spam") out.push(h("p", { class: "day" }, tr("Deleted by themselves after {0} days.", B.keepDays)));
   S.items.forEach((m, i) => {
     if (isDraftList()) return out.push(draftRow(m));
@@ -334,7 +339,7 @@ function drawRows() {
 function who(m) {
   if (m.folder === "sent" && m.people.length === 1) return tr("To {0}", m.to.map(nameOf).join(", ") || tr("nobody"));
   const mine = `${B.user}@${B.domain}`;
-  return m.people.map((p) => p.addr.toLowerCase() === mine ? "eu" : m.people.length > 1 ? nameOf(p).split(" ")[0] : nameOf(p)).join(", ");
+  return m.people.map((p) => p.addr.toLowerCase() === mine ? tr("me") : m.people.length > 1 ? nameOf(p).split(" ")[0] : nameOf(p)).join(", ");
 }
 function row(m, i) {
   const face = m.folder === "sent" && m.to[0] ? m.to[0] : m.people.find((p) => p.addr.toLowerCase() !== `${B.user}@${B.domain}`) || m.from;
@@ -349,13 +354,13 @@ function row(m, i) {
       m.files.length || m.code ? h("div", { class: "pills" }, m.code && Date.now() / 1000 - m.ts < 86400 ? h("button", { type: "button", class: "pill code", title: tr("Copy code"), onclick: () => copy(m.code, tr("Code copied.")) }, icon("copy"), m.code) : "",
         m.files.slice(0, 2).map((f) => h("button", { type: "button", class: "pill", title: f.name, onclick: () => openView(m.files, f) }, icon("clip"), h("span", {}, f.name))), m.natt > 2 ? h("span", { class: "pill" }, "+" + (m.natt - 2)) : "") : ""),
     h("div", { class: "end" }, h("time", { title: full(m.ts) }, S.folder === "snoozed" && m.snooze ? soon(m.snooze) : when(m.ts)),
-      h("div", { class: "marks" }, m.replied ? icon("reply") : "", S.q || ["all", "starred"].includes(S.folder) ? h("small", {}, folderName(m.folder)) : "", ib("star", m.star ? tr("Remove star") : tr("Add star"), () => act([m], m.star ? "unstar" : "star"), "star" + (m.star ? " on" : "")))));
+      h("div", { class: "marks" }, m.replied ? icon("reply") : "", S.q || S.folder.startsWith("q-") || ["all", "starred"].includes(S.folder) ? h("small", {}, folderName(m.folder)) : "", ib("star", m.star ? tr("Remove star") : tr("Add star"), () => act([m], m.star ? "unstar" : "star"), "star" + (m.star ? " on" : "")))));
   return e;
 }
 function draftRow(m) {
   const to = m.to.map(nameOf).join(", ") || tr("No recipient");
   return h("article", { class: "row", onclick: (e) => { if (!e.target.closest("button")) e.currentTarget.querySelector("a").click(); } }, stamp(m.to[0] || { name: "?", addr: "" }),
-    h("div", { class: "mid" }, h("a", { class: "who", href: "#", onclick: (e) => { e.preventDefault(); e.stopPropagation(); openDraft(m); } }, to), h("div", { class: "sub" }, m.subject || tr("(no subject)")), h("div", { class: "snip" }, m.snippet || "(vazio)"),
+    h("div", { class: "mid" }, h("a", { class: "who", href: "#", onclick: (e) => { e.preventDefault(); e.stopPropagation(); openDraft(m); } }, to), h("div", { class: "sub" }, m.subject || tr("(no subject)")), h("div", { class: "snip" }, m.snippet || tr("(empty)")),
       m.error ? h("p", { class: "err", style: { margin: ".4rem 0 0" } }, m.error) : ""),
     h("div", { class: "end" }, h("time", {}, m.state === "queued" ? tr("Goes out {0}", soon(m.due)) : m.state === "sending" ? tr("Sending") : when(m.ts)),
       h("div", { class: "marks" }, m.files.length ? icon("clip") : "", ib("trash", m.state === "queued" ? tr("Cancel sending and delete") : tr("Delete draft"), attempt(async () => { if (await ask(tr("Delete this message?"), tr("Drafts don't go through the trash."), tr("Delete"), true)) { await api("discard", { id: m.id }); load(true); } }), "star"))));
@@ -363,6 +368,7 @@ function draftRow(m) {
 const openDraft = attempt(async (m) => compose(m.state === "queued" ? await api("unsend", { id: m.id }) : m));
 let lastPick = null;
 function toggle(m, range) {
+  S.every = null;
   const ids = S.items.map((i) => i.tid), a = ids.indexOf(lastPick), b = ids.indexOf(m.tid);
   if (range && a >= 0) ids.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((t) => S.sel.add(t));
   else S.sel.has(m.tid) ? S.sel.delete(m.tid) : S.sel.add(m.tid);
@@ -378,12 +384,13 @@ const act = attempt(async (items, what, value, said) => {
   const flag = { read: ["seen", 1], unread: ["seen", 0], star: ["star", 1], unstar: ["star", 0] }[what], hit = S.items.filter((i) => i.keys.some((k) => keys.includes(k)));
   const leaves = !flag && !["tag", "untag", "mute", "unmute"].includes(what);
   if (flag) for (const i of hit) i[flag[0]] = flag[1];
-  else if (S.view === "mail" && !S.q && leaves && !["all", "starred", "waiting"].includes(S.folder) && !S.folder.startsWith("t-")) S.items = S.items.filter((i) => !hit.includes(i));
+  else if (S.view === "mail" && !S.q && leaves && !["all", "starred", "waiting"].includes(S.folder) && !/^[tq]-/.test(S.folder)) S.items = S.items.filter((i) => !hit.includes(i));
   if (leaves || what === "unread") { hit.forEach((i) => S.sel.delete(i.tid)); if (S.open && (S.thread?.messages.some((m) => keys.includes(m.key)))) after(hit); }
   drawRows(); drawHead();
   try {
-    const r = await api("act", { keys, do: what, value }); B.counts = r.counts; drawSide();
-    if (said) toast(said, r.undo.length ? { action: tr("Undo"), run: attempt(async () => { await api("act", { keys, do: "restore", value: r.undo }); load(true); }) } : {});
+    const r = { undo: [] }; S.every = null;
+    for (let i = 0; i < keys.length; i += 1000) { const x = await api("act", { keys: keys.slice(i, i + 1000), do: what, value }); r.undo.push(...x.undo); B.counts = x.counts; } drawSide();
+    if (said) toast(said, r.undo.length ? { action: tr("Undo"), run: attempt(async () => { for (let i = 0; i < r.undo.length; i += 1000) { const u = r.undo.slice(i, i + 1000); await api("act", { keys: u.map((x) => x.key), do: "restore", value: u }); } load(true); }) } : {});
     if (S.thread && flag) { S.thread.messages.forEach((m) => { if (keys.includes(m.key)) m[flag[0]] = flag[1]; }); if (S.open && what !== "read") drawReader(true); }
   } finally { if (S.view === "mail") load(true); }
 });
@@ -437,7 +444,7 @@ async function drawReader(keep) {
     un.forEach((m) => { m.seen = 1; });
   }
 }
-const moreMenu = (at, m) => menu(at, [...extrasMenu(at, m), m.folder !== "sent" && { label: tr("Snooze"), icon: "clock", run: () => snoozeMenu(at, [m.key]) }, { label: tr("Create a rule from this one"), icon: "tag", run: () => settings("rules", { field: "from", text: m.from.addr }) },
+const moreMenu = (at, m) => menu(at, [...extrasMenu(at, m), m.folder !== "sent" && { label: tr("Snooze"), icon: "clock", run: () => snoozeMenu(at, [m.key]) }, { label: tr("Create a rule from this one"), icon: "tag", run: () => ruleForm({ if: { match: "all", rules: [{ f: "from", op: "has", v: [m.from.addr] }] } }) }, { label: tr("Find more like this one"), icon: "sliders", run: () => openFilter({ match: "all", rules: [{ f: "from", op: "has", v: [m.from.addr] }, { f: "subject", op: "has", v: [m.subject.replace(/^((re|fw|fwd|enc|res)\s*:\s*)+/i, "").trim()].filter(Boolean) }] }) },
   { label: tr("Print"), icon: "print", run: () => print() }, { label: tr("Download original (.eml)"), icon: "down", run: () => { location.href = "/api/raw?k=" + encodeURIComponent(m.key); } },
   m.unsub && { label: tr("Unsubscribe"), icon: "x", run: () => unsubscribe(m) }, m.folder !== "sent" && "-", m.folder !== "sent" && { label: tr("Block {0}", m.from.addr), icon: "ban", danger: true, run: () => block(m) }]);
 const block = attempt(async (m) => { if (!await ask(tr("Block {0}?", m.from.addr), tr("The next messages from this address go straight to spam. You can unblock it in settings."), tr("Block"), true)) return; B.blocked = (await api("sender", { addr: m.from.addr, rule: "block" })).blocked; act([m.key], "spam", null, tr("Sender blocked.")); });
@@ -546,7 +553,7 @@ const uploadHere = attempt(async (fs) => {
   if (ok) { toast(plural(ok, tr("file saved."), tr("files saved."))); if (S.view === "files") drawFiles(); }
 });
 function osDrop(e, run) {
-  if (e._drop) return; e._drop = true; let deep = 0; const has = (x) => x.dataTransfer?.types.includes("Files");
+  if (e._drop) return; e._drop = true; e.dataset.drop ||= tr("Drop here to attach"); let deep = 0; const has = (x) => x.dataTransfer?.types.includes("Files");
   e.addEventListener("dragenter", (x) => { if (has(x)) { x.preventDefault(); deep++; e.classList.add("dropping"); } }); e.addEventListener("dragover", (x) => { if (has(x)) x.preventDefault(); });
   e.addEventListener("dragleave", () => { if (--deep <= 0) { deep = 0; e.classList.remove("dropping"); } });
   e.addEventListener("drop", (x) => { deep = 0; e.classList.remove("dropping"); if (has(x) && x.dataTransfer.files.length) { x.preventDefault(); x.stopPropagation(); run([...x.dataTransfer.files]); } });
@@ -701,8 +708,7 @@ const media = matchMedia("(prefers-color-scheme: dark)");
 function look() { const t = B.settings.theme; document.documentElement.dataset.theme = t === "auto" ? (media.matches ? "dark" : "light") : t; document.documentElement.dataset.density = B.settings.density; $("meta[name=theme-color]").content = dark() ? "#0f1220" : "#e9edf6"; }
 media.addEventListener("change", () => B && look());
 const saveSettings = attempt(async (d) => { B.settings = await api("settings", d); look(); return true; });
-const RF = { from: tr("From"), to: tr("To"), subject: tr("Subject"), any: tr("Anywhere") }, RD = { move: tr("move to"), star: tr("add star"), read: tr("mark as read"), archive: tr("archive"), trash: tr("move to the trash"), tag: tr("add the tag") };
-function settings(tab = "general", seed) {
+function settings(tab = "general") {
   const body = h("section"), nav = h("nav", { "aria-label": tr("Settings") }), s = () => B.settings;
   const sw = (k, label, hint, extra) => [h("label", { class: "check" }, h("input", { type: "checkbox", checked: s()[k], onchange: async (e) => { if (extra && !await extra(e.target.checked)) { e.target.checked = false; return; } saveSettings({ [k]: e.target.checked }); } }), label), hint && h("p", { class: "hint", style: { "padding-left": "1.75rem" } }, hint)];
   const select = (k, id, opts) => h("select", { id, onchange: (e) => saveSettings({ [k]: isNaN(e.target.value) ? e.target.value : +e.target.value }) }, opts.map(([v, l]) => h("option", { value: v, selected: s()[k] === v }, l)));
@@ -713,10 +719,7 @@ function settings(tab = "general", seed) {
         h("p", { class: "btns" }, btn(tr("Notifications"), () => { tab = "alerts"; draw(); }, "", "bell"))]; }],
     spam: [tr("Spam and privacy"), "shield", () => [h("h2", {}, tr("Spam and privacy")), sw("spam", tr("Send suspicious messages to Spam"), tr("Checks who sent it, the links, the attachments and what you marked as spam before.")), sw("images", tr("Always show pictures from the internet"), tr("The sender can tell when you open the message.")), h("h3", {}, tr("Blocked senders")),
       B.blocked.length ? B.blocked.map((a) => h("div", { class: "rule" }, h("span", {}, a), btn(tr("Unblock"), attempt(async () => { B.blocked = (await api("sender", { addr: a, rule: "" })).blocked; draw(); }), "small"))) : h("p", { class: "hint" }, tr("Nobody. You can block from a message's menu."))]],
-    rules: [tr("Rules"), "tag", () => { const f = h("select", { id: "r-f" }, Object.entries(RF).map(([v, l]) => h("option", { value: v, selected: seed?.field === v }, l))), t = h("input", { id: "r-t", value: seed?.text || "", placeholder: tr("invoices@company.com") }), fo = h("select", { id: "r-o" }, B.folders.filter((x) => !x.files).map((x) => h("option", { value: x.id }, x.name))), tg = h("select", { id: "r-g" }, TAGS().map((x) => h("option", { value: x.id }, x.name))), wrap = h("div", {}, h("label", { for: "r-o" }, tr("Folder")), fo), wrapT = h("div", { hidden: true }, h("label", { for: "r-g" }, tr("Tag")), tg), a = h("select", { id: "r-d", onchange: () => { wrap.hidden = a.value !== "move"; wrapT.hidden = a.value !== "tag"; } }, Object.entries(RD).map(([v, l]) => h("option", { value: v }, l.replace(/^./, (c) => c.toUpperCase()))));
-      return [h("h2", {}, tr("Rules")), h("p", { class: "hint" }, tr("They apply to messages that arrive from now on.")), s().rules.map((r, i) => h("div", { class: "rule" }, h("span", {}, tr("{0} contains \"{1}\": {2}{3}", RF[r.field], r.text, RD[r.do], ["move", "tag"].includes(r.do) ? " " + folderName(r.folder) : "")), ib("trash", tr("Delete rule"), async () => { await saveSettings({ rules: s().rules.filter((_, n) => n !== i) }); draw(); }))),
-        h("h3", {}, tr("New rule")), h("div", { class: "two" }, h("div", {}, h("label", { for: "r-f" }, tr("Look in")), f), h("div", {}, h("label", { for: "r-t" }, tr("Containing")), t), h("div", {}, h("label", { for: "r-d" }, tr("Do")), a), wrap, wrapT),
-        h("p", { class: "wrap", style: { "margin-top": "1rem", display: "flex", gap: ".6rem" } }, btn(tr("Create rule"), async () => { if (!t.value.trim()) { t.focus(); return toast(tr("Write what the rule should look for."), { err: true }); } if (a.value === "move" && !fo.value) return toast(tr("Create a folder first."), { err: true }); if (await saveSettings({ rules: [...s().rules, { field: f.value, text: t.value, do: a.value, folder: a.value === "tag" ? tg.value : fo.value }] })) { seed = null; toast(tr("Rule created.")); draw(); } }, "primary"), btn(tr("New folder"), async () => { if (await newFolder(0)) { seed = { field: f.value, text: t.value }; draw(); } }, "", "plus"))]; }],
+    rules: [tr("Rules"), "bolt", () => rulesTab(draw)],
     templates: [tr("Templates"), "draft", () => { const n = h("input", { id: "t-n", maxlength: 80 }), x = h("textarea", { id: "t-t" }); return [h("h2", {}, tr("Templates")), h("p", { class: "hint" }, tr("Ready-made texts to insert while you write.")), s().templates.map((t, i) => h("div", { class: "rule" }, h("span", {}, t.name), ib("trash", tr("Delete template"), async () => { await saveSettings({ templates: s().templates.filter((_, k) => k !== i) }); draw(); }))),
       h("label", { for: "t-n" }, tr("Name")), n, h("label", { for: "t-t" }, tr("Text")), x, h("p", { style: { "margin-top": ".8rem" } }, btn(tr("Save template"), async () => { if (!n.value.trim() || !x.value.trim()) return toast(tr("Fill in the name and the text."), { err: true }); if (await saveSettings({ templates: [...s().templates, { name: n.value, text: x.value }] })) draw(); }, "primary"))]; }],
     password: [tr("Password"), "shield", () => { const f = (id, l, ac) => [h("label", { for: id }, l), h("input", { id, type: "password", autocomplete: ac, required: true, minlength: ac === "new-password" ? 8 : null })]; return [h("h2", {}, tr("Password")), h("form", { onsubmit: attempt(async (e) => { e.preventDefault(); const [a, b, c] = ["p-a", "p-b", "p-c"].map((i) => $("#" + i).value); if (b !== c) throw new Error(tr("The two new passwords are not the same.")); await api("password", { now: a, new: b }); toast(tr("Password changed. Your other devices were signed out.")); draw(); }) }, h("input", { type: "text", autocomplete: "username", value: B.user, hidden: true }), f("p-a", tr("Current"), "current-password"), f("p-b", tr("New (8 characters or more)"), "new-password"), f("p-c", tr("Repeat the new one"), "new-password"), h("p", { style: { "margin-top": "1rem" } }, h("button", { class: "btn primary" }, tr("Change password"))))]; }],
@@ -725,15 +728,15 @@ function settings(tab = "general", seed) {
   const d = dialog(h("div", { class: "grid" }, nav, body), "set"); draw();
 }
 const helpBox = (title, list) => { const d = dialog(h("div", { class: "dlg" }, h("h2", {}, title), h("table", { class: "tbl" }, h("tbody", {}, list.map(([a, b]) => h("tr", {}, h("th", { scope: "row" }, h("kbd", {}, a)), h("td", { style: { width: "auto", "max-width": "none", "white-space": "normal" } }, b))))), h("div", { class: "foot" }, btn(tr("Close"), () => d.close(), "primary")))); };
-const shortcuts = () => helpBox(tr("Keyboard shortcuts"), [["c", tr("Compose")], ["/", tr("Search")], ["j k", tr("Next or previous message")], ["Enter", tr("Open")], ["x", tr("Select")], ["r a f", tr("Reply, to all, forward")], ["e", tr("Archive##verb")], ["#", tr("Delete")], ["!", tr("Mark as spam")], ["s", tr("Star")], ["u", tr("Mark as unread")], ["v", tr("Move to a folder")], ["l", tr("Tags")], ["Ctrl K", tr("Go to a folder, person or action")], ["Ctrl Enter", tr("Send")], ["Esc", tr("Back")]]);
-const searchHelp = () => helpBox(tr("Search better"), [[tr("with:ana"), tr("Exchanged with Ana, both ways")], [tr("from:ana"), tr("Messages from Ana")], [tr("to:company"), tr("Sent to that address")], [tr("subject:invoice"), tr("Only in the subject")], [tr("has:attachment"), tr("With files")], [tr("is:unread"), tr("Not read yet")], [tr("in:spam"), tr("Inside spam (or trash, archive, sent)")], [tr("after:2026-12-01"), tr("From that day on")], [tr("before:2026-12-31"), tr("Before that day")]]);
+const shortcuts = () => helpBox(tr("Keyboard shortcuts"), [["c", tr("Compose")], ["/", tr("Search")], ["Shift F", tr("Advanced filter")], ["j k", tr("Next or previous message")], ["Enter", tr("Open")], ["x", tr("Select")], ["r a f", tr("Reply, to all, forward")], ["e", tr("Archive##verb")], ["#", tr("Delete")], ["!", tr("Mark as spam")], ["s", tr("Star")], ["u", tr("Mark as unread")], ["v", tr("Move to a folder")], ["l", tr("Tags")], ["Ctrl K", tr("Go to a folder, person or action")], ["Ctrl Enter", tr("Send")], ["Esc", tr("Back")]]);
+const searchHelp = () => helpBox(tr("Search better"), [[tr("with:ana"), tr("Exchanged with Ana, both ways")], [tr("from:ana"), tr("Messages from Ana")], [tr("to:company"), tr("Sent to that address")], [tr("subject:invoice"), tr("Only in the subject")], [tr("has:attachment"), tr("With files")], [tr("is:unread"), tr("Not read yet")], ["has:pdf", tr("With a PDF (or image, document, spreadsheet, video)")], ["newer:7d", tr("From the last 7 days (also 2w, 3m, 1y)")], ["older:1y", tr("Older than a year")], ["larger:5mb", tr("Bigger than 5 MB")], ["-newsletter", tr("Without that word")], ["ana OR rui", tr("Either of them")], [tr("in:spam"), tr("Inside spam (or trash, archive, sent)")], [tr("after:2026-12-01"), tr("From that day on")], [tr("before:2026-12-31"), tr("Before that day")]]);
 function keys(e) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); return palette(); }
   if (e.ctrlKey || e.metaKey || e.altKey || $("dialog[open]") || $(".menu") || viewer || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable) return;
   const cur = S.items[S.cursor], t = S.open && S.thread, last = t?.messages.at(-1), items = picked().length ? picked() : cur ? [cur] : [];
   const ks = t ? t.messages.filter((m) => m.folder === last.folder).map((m) => m.key) : allKeys(items.filter((i) => i.keys));
   const step = (n) => { if (S.view !== "mail" || isDraftList() || !S.items.length) return; S.cursor = Math.max(0, Math.min(S.items.length - 1, S.cursor + n)); if (S.open) go(`${listHash()}/${encodeURIComponent(S.items[S.cursor].key)}`); else drawRows(); $(".row.cursor")?.scrollIntoView({ block: "nearest" }); };
-  const on = ks.length, map = { c: () => compose(), "/": () => searchBox.focus(), "?": shortcuts, j: () => step(1), k: () => step(-1), ArrowDown: () => !S.open && step(1), ArrowUp: () => !S.open && step(-1), Escape: () => S.sel.size ? clearSel() : S.open && go(listHash()),
+  const on = ks.length, map = { c: () => compose(), "/": () => searchBox.focus(), F: () => openFilter(), "?": shortcuts, j: () => step(1), k: () => step(-1), ArrowDown: () => !S.open && step(1), ArrowUp: () => !S.open && step(-1), Escape: () => S.sel.size ? clearSel() : S.open && go(listHash()),
     Enter: () => cur && !S.open && e.target.tagName !== "BUTTON" && e.target.tagName !== "A" && go(`${listHash()}/${encodeURIComponent(cur.key)}`), x: () => cur && !S.open && toggle(cur), r: () => (last || cur) && replyTo((last || cur).key, "reply"), a: () => (last || cur) && replyTo((last || cur).key, "all"), f: () => (last || cur) && replyTo((last || cur).key, "forward"),
     e: () => on && moveTo(ks, "archive"), "#": () => on && moveTo(ks, "trash"), "!": () => on && moveTo(ks, "spam"), u: () => on && act(ks, "unread"), s: () => on && act(t ? [last.key] : ks, (last || cur).star ? "unstar" : "star"), l: () => on && tagMenu(t ? reader : rowsBox, ks, t ? last.tags : cur?.tags || []), v: () => on && moveMenu(t ? reader : rowsBox, ks, (last || cur).folder) };
   if (map[e.key] && S.view === "mail" || ["c", "/", "?"].includes(e.key)) { if (["Enter", "ArrowDown", "ArrowUp"].includes(e.key) && !cur && S.view !== "mail") return; if (e.key !== "Enter" || (cur && !S.open && !["BUTTON", "A"].includes(e.target.tagName))) e.preventDefault(); map[e.key](); }
@@ -760,7 +763,7 @@ function listen() {
     if (d.type === "nudge") toast(tr("{0} hasn't replied yet: {1}", d.who, d.subject), { action: tr("Open"), run: () => go("#/waiting/" + encodeURIComponent(d.key)), ms: 15000 });
     if (d.type === "import") { if (d.done || d.n % 100 === 0) toast(d.error || (d.done ? tr("Import finished: {0}{1}{2}.", plural(d.n, tr("new message"), tr("new messages")), d.same ? tr(", {0} already here", d.same) : "", d.bad ? tr(", {0} couldn't be read", d.bad) : "") : tr("Importing: {0} messages…", d.n)), { err: !!d.error, ms: d.done ? 12000 : 4000 }); }
     if (d.type === "sendfail") toast(d.error, { err: true, ms: 15000, action: tr("Open"), run: () => go("#/drafts") });
-    if (d.type === "new" && !["spam", "trash"].includes(d.folder) && !d.seen) {
+    if (d.type === "new" && !["spam", "trash"].includes(d.folder) && !d.seen && !d.quiet) {
       const hash = `#/${d.folder}/${encodeURIComponent(d.key)}`; if (B.settings.sound) ping();
       toast(`${d.from || tr("Somebody")}: ${d.subject || tr("(no subject)")}`, { action: d.code ? tr("Copy {0}", d.code) : tr("Open"), run: () => d.code ? copy(d.code, tr("Code copied.")) : go(hash), ms: 8000 });
       if (B.settings.notify && !store.get("push", "") && document.hidden && window.Notification?.permission === "granted") navigator.serviceWorker?.ready.then((r) => r.showNotification(d.from || tr("New mail"), { body: d.subject || tr("(no subject)"), icon: "/assets/icon-192.png", tag: d.key, data: { hash } })).catch(() => {});

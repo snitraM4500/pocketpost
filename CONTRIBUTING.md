@@ -7,7 +7,7 @@ Bug reports, translations and fixes are welcome. For a larger change, open an is
 - Run `python3 -m unittest discover tests` before you open a pull request. Add a test for what you change.
 - Never put real mail, addresses or keys in an issue, a test or a screenshot. Use `example.com`.
 
-`src/server.py`, `extra.py` and `accounts.py` become one Python file. `app.js` and `extra.js` become one script, and so do the two style sheets.
+`src/server.py`, `filters.py`, `extra.py` and `accounts.py` become one Python file. `app.js`, `extra.js` and `filters.js` become one script, and so do the style sheets.
 
 ## Translations
 

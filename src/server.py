@@ -58,6 +58,7 @@ import urllib.error
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from email.header import decode_header, make_header
 from email.message import EmailMessage
 from html.parser import HTMLParser
@@ -102,6 +103,7 @@ lock = threading.RLock()
 failed = {}      # user -> (attempts, last_attempt_time)
 streams = {}     # user -> set of queues (open browser windows)
 wake = threading.Event()
+hushed = set()    # (user, key) of new mail a rule asked not to announce
 
 
 # ---------- database ----------
@@ -116,6 +118,7 @@ CREATE TABLE IF NOT EXISTS msgs(
   PRIMARY KEY(user, key));
 CREATE INDEX IF NOT EXISTS msgs_folder ON msgs(user, folder, sts);
 CREATE INDEX IF NOT EXISTS msgs_tid ON msgs(user, tid);
+CREATE INDEX IF NOT EXISTS msgs_unread ON msgs(user, folder, tid) WHERE seen=0;
 CREATE TABLE IF NOT EXISTS refs(user TEXT, mid TEXT, tid TEXT, PRIMARY KEY(user, mid));
 CREATE TABLE IF NOT EXISTS files(
   user TEXT, key TEXT, part INTEGER, name TEXT, ctype TEXT, kind TEXT, size INTEGER,
@@ -283,13 +286,14 @@ def pw_mark(user):
 
 
 DEFAULTS = {"name": "", "lang": "", "signature": "", "theme": "auto", "density": "normal", "images": False,
-            "notify": False, "sound": True, "undo": UNDO_SECONDS, "spam": True, "rules": [], "templates": [],
+            "notify": False, "sound": True, "undo": UNDO_SECONDS, "spam": True, "rules": [], "auto": [], "saved": [], "templates": [],
             "vacation": {"on": False, "subject": "", "text": "", "from": "", "until": ""}, "quiet": "", "who": "all", "remind": 30}
 
 
 def get_settings(user):
     r = one("SELECT data FROM settings WHERE user=?", user)
-    return {**DEFAULTS, **(json.loads(r["data"]) if r else {})}
+    kept = json.loads(r["data"]) if r else {}
+    return {**DEFAULTS, **({} if "auto" in kept else {"auto": old_rules(kept.get("rules", []))}), **kept}
 
 
 def clean_settings(user, new):
@@ -307,11 +311,10 @@ def clean_settings(user, new):
             cur[k] = bool(new[k])
     if new.get("undo") in (0, 8, 20, 30):
         cur["undo"] = new["undo"]
-    if isinstance(new.get("rules"), list):
-        cur["rules"] = [
-            {"field": r["field"], "text": str(r["text"])[:200].strip(), "do": r["do"], "folder": str(r.get("folder", ""))[:40]}
-            for r in new["rules"][:50] if isinstance(r, dict) and r.get("field") in ("from", "to", "subject", "any")
-            and r.get("do") in ("move", "star", "read", "archive", "trash", "tag") and str(r.get("text", "")).strip()]
+    if isinstance(new.get("auto"), list):
+        cur["auto"] = clean_auto(user, new["auto"])
+    if isinstance(new.get("saved"), list):
+        cur["saved"] = clean_saved(new["saved"])
     if isinstance(new.get("templates"), list):
         cur["templates"] = [{"name": str(t.get("name", ""))[:80], "text": str(t.get("text", ""))[:10000]}
                             for t in new["templates"][:50] if isinstance(t, dict) and str(t.get("name", "")).strip()]
@@ -663,7 +666,9 @@ def clean_html(page, cid_url=lambda c: ""):
 
 def fold(text):
     """Lowercase without accents, so 'joao' finds 'João'."""
-    return "".join(c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c)).lower()
+    if not text or text.isascii():
+        return (text or "").lower()
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c)).lower()
 
 
 CODE_WORD = re.compile(r"(?i)c[oó]digo|\bcode\b|\botp\b|passcode|verifica|\bpin\b")
@@ -855,25 +860,7 @@ def index_mail(user, folder, key, rel, raw, ts, fresh=False):
     flags = rel.partition(":2,")[2]
     seen, star, replied = int("S" in flags or folder == "sent"), int("F" in flags), int("R" in flags)
     target = folder
-    if fresh:
-        conf = get_settings(user)
-        if score >= 99 or (conf["spam"] and score >= SPAM_LIMIT):
-            target = "spam"
-        else:
-            hay = {"from": f"{info['fname']} {info['faddr']}", "to": json.dumps(rcpt, ensure_ascii=False), "subject": info["subject"]}
-            hay["any"] = " ".join(hay.values()) + " " + text[:20000]
-            for r in conf["rules"]:
-                if fold(r["text"]) in fold(hay[r["field"]]):
-                    if r["do"] == "move" and folder_ok(user, r["folder"]):
-                        target = r["folder"]
-                    elif r["do"] in ("archive", "trash"):
-                        target = r["do"]
-                    elif r["do"] == "star":
-                        star = 1
-                    elif r["do"] == "read":
-                        seen = 1
-                    elif r["do"] == "tag" and one("SELECT 1 FROM folders WHERE user=? AND id=? AND files=2", user, r["folder"]):
-                        run("INSERT OR IGNORE INTO labels VALUES(?,?,?)", user, key, r["folder"])
+    spam = fresh and (score >= 99 or get_settings(user)["spam"] and score >= SPAM_LIMIT)
     ids = re.findall(r"<[^<>\s]+>", f"{msg.get('Message-ID') or ''} {msg.get('In-Reply-To') or ''} {msg.get('References') or ''}")[:60]
     mid = (re.findall(r"<[^<>\s]+>", str(msg.get("Message-ID") or "")) or [""])[0]
     shown = [a for a in atts if not a["inline"]]
@@ -900,6 +887,20 @@ def index_mail(user, folder, key, rel, raw, ts, fresh=False):
         for a in shown:
             run("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?)", user, key, a["part"], a["name"], a["ctype"],
                 kind_of(a["name"], a["ctype"]), len(part_bytes(a["p"])))
+        if fresh:                          # now that the message can be searched, the rules ask about it the same way
+            try:
+                does = run_rules(user, key) if score < 99 else {}
+            except Exception:              # a rule must never keep a message from arriving
+                does = {}
+                traceback.print_exc()
+            if spam and not does.get("nospam"):
+                target = "spam"
+            elif does:
+                target, seen, star = does.get("folder", folder), int(seen or does.get("seen", 0)), int(star or does.get("star", 0))
+                for t in does["tags"]:
+                    run("INSERT OR IGNORE INTO labels VALUES(?,?,?)", user, key, t)
+                if does.get("quiet"):
+                    hushed.add((user, key))
         if folder == "sent":
             for r in rcpt:
                 run("INSERT OR IGNORE INTO senders VALUES(?,?,'ok')", user, r["addr"].lower())
@@ -948,62 +949,23 @@ def msg_view(m):
             "snooze": m["snooze"] if m["snooze"] > time.time() else 0}
 
 
-OPERATOR = re.compile(r'(?i)(?<!\S)(com|with|de|from|para|to|assunto|subject|tem|has|is|antes|before|depois|after|em|in):("[^"]*"|\S+)')
-FOLDER_WORD = {"entrada": "inbox", "inbox": "inbox", "arquivo": "archive", "archive": "archive", "enviados": "sent", "sent": "sent",
-               "spam": "spam", "lixo": "trash", "trash": "trash"}
-
-
 def like(col, word):
     esc = fold(word).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"{col} LIKE ? ESCAPE '\\'", f"%{esc}%"
 
 
-def search_sql(q):
-    where, args, folder = [], [], None
-    for op, val in OPERATOR.findall(q):
-        op, val = op.lower(), val.strip('"')
-        if op in ("de", "from"):
-            c, a = like("fold(fname||' '||faddr)", val)
-        elif op in ("com", "with"):
-            c, a = like("fold(faddr||' '||fname||' '||rcpt)", val)
-        elif op in ("para", "to"):
-            c, a = like("fold(rcpt)", val)
-        elif op in ("assunto", "subject"):
-            c, a = like("fold(subject)", val)
-        elif op in ("em", "in"):
-            folder = FOLDER_WORD.get(fold(val))
-            continue
-        elif op in ("antes", "before", "depois", "after"):
-            try:
-                t = time.mktime(time.strptime(val, "%Y-%m-%d" if val[:4].isdigit() else "%d/%m/%Y"))
-            except (ValueError, OverflowError):
-                continue
-            where.append("ts<?" if op in ("antes", "before") else "ts>=?")
-            args.append(t)
-            continue
-        else:
-            v = fold(val)
-            where.append({"anexo": "natt>0", "attachment": "natt>0", "estrela": "star=1", "starred": "star=1",
-                          "nao-lida": "seen=0", "unread": "seen=0", "lida": "seen=1", "read": "seen=1"}.get(v, "1"))
-            continue
-        where.append(c)
-        args.append(a)
-    for word in OPERATOR.sub(" ", q).split()[:8]:
-        c, a = like("ftext", word.strip('"'))
-        where.append(c)
-        args.append(a)
-    return where, args, folder
+QUICK = {"unread": "seen=0", "files": "natt>0", "star": "star=1"}          # the buttons above the list
 
 
-def list_threads(user, folder, q="", flt="", offset=0):
+def list_threads(user, folder, q="", flt="", offset=0, only_keys=False):
     now = time.time()
     where, args = ["user=?"], [user]
-    if q:
-        w, a, only = search_sql(q)
+    saved = saved_search(user, folder) if folder.startswith("q-") and not q else None
+    asked = asked_filter(user, q) if q else saved["filter"] if saved else None
+    if asked:
+        w, a = search_where(user, asked)
         where += w
         args += a
-        where.append("folder=?" if only else "folder NOT IN ('spam','trash')")
-        args += [only] if only else []
     elif folder == "starred":
         where.append("star=1 AND folder NOT IN ('spam','trash')")
     elif folder == "all":
@@ -1023,8 +985,10 @@ def list_threads(user, folder, q="", flt="", offset=0):
         if folder == "inbox":
             where.append("snooze<=?")
             args.append(now)
-    where += {"unread": ["seen=0"], "files": ["natt>0"], "star": ["star=1"]}.get(flt, [])
+    where[1:1] = [QUICK[x] for x in flt.split(",") if x in QUICK]           # before the slower questions
     cond = " AND ".join(where)
+    if only_keys:
+        return [r["key"] for r in rows(f"SELECT key FROM msgs WHERE {cond} ORDER BY sts DESC LIMIT 20000", *args)]
     heads = rows(f"SELECT tid, MAX(sts) t FROM msgs WHERE {cond} GROUP BY tid ORDER BY t DESC, tid LIMIT ? OFFSET ?", *args, PAGE + 1, offset)
     out = []
     for h in heads[:PAGE]:
@@ -1041,7 +1005,11 @@ def list_threads(user, folder, q="", flt="", offset=0):
                     natt=sum(m["natt"] for m in ms), subject=ms[0]["subject"] or last["subject"], tags=tags_of(user, keys),
                     files=[dict(f) for f in rows(f"SELECT key,part,name,kind,size FROM files WHERE user=? AND key IN ({marks(keys)}) LIMIT 3", user, *keys)] if any(m["natt"] for m in ms) else [])
         out.append(last)
-    return {"items": out, "more": len(heads) > PAGE}
+    out = {"items": out, "more": len(heads) > PAGE}
+    if asked and not offset:
+        n = one(f"SELECT COUNT(DISTINCT tid) t, COUNT(*) n FROM msgs WHERE {cond}", *args)
+        out.update(filter=asked, found=n["t"], messages=n["n"])
+    return out
 
 
 def counts(user):
@@ -1054,6 +1022,9 @@ def counts(user):
     total["snoozed"] = one("SELECT COUNT(DISTINCT tid) n FROM msgs WHERE user=? AND snooze>?", user, now)["n"]
     total["waiting"] = one("SELECT COUNT(*) n FROM followups WHERE user=?", user)["n"]
     unread["waiting"] = one("SELECT COUNT(*) n FROM followups WHERE user=? AND told=1", user)["n"]
+    for s in get_settings(user)["saved"]:
+        w, a = search_where(user, s["filter"])
+        unread[s["id"]] = one(f"SELECT COUNT(DISTINCT tid) n FROM msgs INDEXED BY msgs_unread WHERE user=? AND seen=0 AND {' AND '.join(w)}", user, *a)["n"]
     total["tasks"] = one("SELECT COUNT(*) n FROM tasks WHERE user=? AND done=0 AND due<>'' AND due<=?", user, time.strftime("%Y-%m-%d"))["n"]
     return {"unread": unread, "total": total}
 
@@ -1760,7 +1731,9 @@ class App(BaseHTTPRequestHandler):
                 states = ("draft",) if folder == "drafts" else ("queued", "sending")
                 got = rows(f"SELECT * FROM drafts WHERE user=? AND state IN ({marks(states)}) ORDER BY ts DESC LIMIT 200", user, *states)
                 return self.json({"items": [draft_view(r) for r in got], "more": False, "counts": counts(user)})
-            return self.json({**list_threads(user, folder, q.get("q", "")[:300], q.get("filter", ""), off), "counts": counts(user)})
+            if q.get("keys"):                    # everything in the list, not only the page on screen
+                return self.json({"keys": list_threads(user, folder, q.get("q", "")[:8000], q.get("filter", ""), only_keys=True)})
+            return self.json({**list_threads(user, folder, q.get("q", "")[:8000], q.get("filter", ""), off), "counts": counts(user)})
         if name == "thread":
             t = thread_view(user, q.get("k"))
             return self.json(t) if t else self.refuse(tr("This message is no longer here."), 404)
@@ -2083,7 +2056,8 @@ class App(BaseHTTPRequestHandler):
                     tell(u, "accounts")
         m = get_msg(user, key)
         if m:
-            tell(user, "new", **{"key": key, "from": m["fname"], "subject": m["subject"], "folder": folder, "seen": m["seen"], "code": m["code"]})
+            tell(user, "new", **{"key": key, "from": m["fname"], "subject": m["subject"], "folder": folder, "seen": m["seen"], "code": m["code"], "quiet": (user, key) in hushed})
+        hushed.discard((user, key))
 
 
 # ---------- command line ----------
@@ -2106,6 +2080,7 @@ def serve():
         print(tr("Warning: SMTP_LOGIN/SMTP_KEY are missing - receiving works, sending doesn't."), flush=True)
     open_db()
     _db.create_function("fold", 1, fold, deterministic=True)
+    _db.create_function("people", 1, fold_people, deterministic=True)
     upgrade_db()
     # a message caught mid-send by a crash may have gone out: never resend it alone
     for r in rows("SELECT id,user FROM drafts WHERE state='sending'"):
